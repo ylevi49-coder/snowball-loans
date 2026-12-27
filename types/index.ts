@@ -17,7 +17,10 @@ export interface Loan {
   rateMin?: number;
   rateMax?: number;
   rateAvg?: number;
+  /** The bank's payment table. Dates are YYYY-MM-DD and balance is after the payment. */
   importedSchedule?: ImportedPaymentRow[];
+  /** true: the plan follows the table. false: the person changed the loan by hand since. */
+  useSchedule?: boolean;
 }
 
 export interface ImportedPaymentRow {
@@ -79,14 +82,3 @@ export interface ActionItem {
   isExtra: boolean;
   note?: string;
 }
-
-export interface VariableRateAnalysis {
-  isVariable: boolean;
-  isAmortizationTable: boolean;
-  avgRate: number;
-  minRate: number;
-  maxRate: number;
-  rateSpread: number;
-  rowCount: number;
-}
-

@@ -6,7 +6,7 @@ const used = new Map<string, number>();
 /** null when no key is set. Everything except file reading by AI works without it. */
 export function aiClient(): Anthropic | null {
   const apiKey = process.env.ANTHROPIC_API_KEY;
-  return apiKey ? new Anthropic({ apiKey, timeout: 120_000 }) : null;
+  return apiKey ? new Anthropic({ apiKey, timeout: 15 * 60_000 }) : null;
 }
 
 export const aiModel = () => process.env.ANTHROPIC_MODEL || "claude-sonnet-4-6";

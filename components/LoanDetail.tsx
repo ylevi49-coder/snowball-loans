@@ -4,6 +4,8 @@ import type { Loan, LoanStatus } from "@/types";
 import { Modal } from "./ui/modal";
 import { Button } from "./ui/button";
 import { calcMonthlyInterest } from "@/lib/loanEngine";
+import { rowOfDay } from "@/lib/schedule";
+import { ScheduleTable } from "./ScheduleTable";
 import { formatCurrency, addMonths, today, formatDate } from "@/lib/utils";
 import { Calendar, TrendingDown, Wallet, Sigma, AlertTriangle, RefreshCw } from "lucide-react";
 
@@ -100,18 +102,27 @@ export function LoanDetail({ open, loan, onSave, onClose }: LoanDetailProps) {
     [enteredBalance, rate, payment, elapsed, isHistoricDate]
   );
 
+  // The bank's table holds as long as the numbers weren't changed by hand.
+  const bankRows = loan?.importedSchedule;
+  const edited = loan !== null && (enteredBalance !== loan.currentBalance || rate !== loan.annualInterestRate || payment !== loan.monthlyPayment || isHistoricDate);
+  const followsBank = Boolean(bankRows && loan?.useSchedule && !edited);
+
   // Amortization from today's balance
-  const schedule = useMemo(
-    () => buildAmortization(currentBalance, rate, payment, today()),
-    [currentBalance, rate, payment]
-  );
+  const schedule = useMemo<AmortRow[]>(() => {
+    if (followsBank && bankRows) {
+      return bankRows.slice(rowOfDay(bankRows, today()) + 1).map((r, i) => ({
+        month: i + 1, date: r.date ?? "", payment: r.payment ?? 0, principal: r.principal ?? 0, interest: r.interest ?? 0, balance: r.balance ?? 0,
+      }));
+    }
+    return buildAmortization(currentBalance, rate, payment, today());
+  }, [followsBank, bankRows, currentBalance, rate, payment]);
 
   const totalMonths = schedule.length;
   const totalInterest = schedule.reduce((s, r) => s + r.interest, 0);
   const totalPaid = schedule.reduce((s, r) => s + r.payment, 0);
   const payoffDate = totalMonths > 0 ? schedule[schedule.length - 1].date : "—";
   const monthlyInterest = calcMonthlyInterest(currentBalance, rate);
-  const diverges = payment > 0 && payment <= monthlyInterest;
+  const diverges = !followsBank && payment > 0 && payment <= monthlyInterest;
 
   const handleSave = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -124,6 +135,7 @@ export function LoanDetail({ open, loan, onSave, onClose }: LoanDetailProps) {
       currentBalance: Math.round(currentBalance * 100) / 100,
       annualInterestRate: rate,
       monthlyPayment: payment,
+      ...(bankRows && edited ? { useSchedule: false } : {}),
       status,
       notes,
     });
@@ -298,8 +310,19 @@ export function LoanDetail({ open, loan, onSave, onClose }: LoanDetailProps) {
           </div>
         )}
 
+        {/* ── The bank's table ── */}
+        {bankRows && (
+          <div>
+            <p className="text-xs font-semibold text-slate-500 mb-2">
+              הטבלה מהקובץ, {bankRows.length} תשלומים.{" "}
+              {followsBank ? "החישובים הולכים לפיה, כולל שינויי הריבית." : loan.useSchedule ? "אם תשמור את השינוי, החישובים כבר לא ילכו לפי הטבלה." : "החישובים לא הולכים לפיה, אלא לפי הריבית והתשלום שלמעלה."}
+            </p>
+            <ScheduleTable rows={bankRows} />
+          </div>
+        )}
+
         {/* ── Amortization table ── */}
-        {schedule.length > 0 && (
+        {!followsBank && schedule.length > 0 && (
           <div>
             <div className="flex items-center gap-2 mb-2">
               <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide">לוח סילוקין</p>

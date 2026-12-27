@@ -4,6 +4,7 @@ import type { Loan, PayoffPlan, PayoffStrategy } from "@/types";
 import { runPayoffSimulation, runBaselineSimulation } from "@/lib/snowballEngine";
 import { SAMPLE_LOANS } from "@/lib/sampleLoans";
 import { parseLoans } from "@/lib/schemas";
+import { atToday } from "@/lib/schedule";
 import { formatDate, today } from "@/lib/utils";
 import { Dashboard } from "@/components/Dashboard";
 import { LoanTable } from "@/components/LoanTable";
@@ -49,7 +50,7 @@ interface Props {
 
 /** The whole loans screen. The person's own page and the admin's view of a user both use it. */
 export function LoanWorkspace({ initialLoans, subtitle, exportName, save, headerExtra }: Props) {
-  const [loans, setLoans] = useState<Loan[]>(initialLoans);
+  const [loans, setLoans] = useState<Loan[]>(() => initialLoans.map((l) => atToday(l)));
   const [demo, setDemo] = useState(false);
   const [activeTab, setActiveTab] = useState<TabId>("dashboard");
   const [strategy, setStrategy] = useState<LocalStrategy>("snowball");

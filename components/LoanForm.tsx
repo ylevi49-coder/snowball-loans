@@ -43,6 +43,8 @@ export function LoanForm({ open, onClose, onSave, loan }: LoanFormProps) {
       currentBalance: Number(form.currentBalance) || 0,
       annualInterestRate: Number(form.annualInterestRate) || 0,
       monthlyPayment: Number(form.monthlyPayment) || 0,
+      // Numbers changed by hand replace the bank's table in the calculation.
+      ...(loan?.useSchedule && (["currentBalance", "annualInterestRate", "monthlyPayment"] as const).some((k) => (Number(form[k]) || 0) !== loan[k]) ? { useSchedule: false } : {}),
       status: (form.status as LoanStatus) || "active",
       priority: loan?.priority ?? 99,
       startDate: loan?.startDate || today(),

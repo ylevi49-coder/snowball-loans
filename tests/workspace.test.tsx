@@ -84,20 +84,83 @@ test("a loan name can't run code in the print window", async () => {
   expect(write.mock.calls[0][0]).not.toContain("<img");
 });
 
-test("importing a csv file by hand-matched columns", async () => {
+async function openFile(user: ReturnType<typeof userEvent.setup>, content: string, name = "bank.csv") {
+  await user.click(screen.getAllByRole("button", { name: "ייבוא קובץ" })[0]);
+  await user.upload(document.getElementById("import-file-input") as HTMLInputElement, new File([content], name));
+}
+const H = "תאריך,קרן,ריבית,יתרה";
+const track = (amount: number, rates: number[]) => {
+  let balance = amount;
+  return rates.map((rate, i) => {
+    const interest = Math.round(balance * rate / 12) / 100;
+    const principal = amount / rates.length;
+    balance -= principal;
+    return `10/${String((i % 12) + 1).padStart(2, "0")}/${2030 + Math.floor(i / 12)},${principal},${interest},${balance}`;
+  }).join("\n");
+};
+
+test("importing unknown columns, matched by hand", async () => {
   vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ mapping: {}, explanation: "" }));
   const { save, user } = setup([loan("קיימת")]);
   await user.click(screen.getByRole("button", { name: "ייבוא קובץ" }));
-  const file = new File(["שם,יתרה,ריבית,תשלום\nרכב,\"12,500\",5.2%,640\n"], "loans.csv", { type: "text/csv" });
-  await user.upload(document.getElementById("import-file-input") as HTMLInputElement, file);
-  await screen.findByText("עמודה בקובץ");
-  for (const [col, field] of [["שם", "name"], ["יתרה", "currentBalance"], ["ריבית", "annualInterestRate"], ["תשלום", "monthlyPayment"]]) {
-    const row = screen.getByText(col, { selector: "td" }).closest("tr")!;
-    await user.selectOptions(within(row).getByRole("combobox"), field);
+  await user.upload(document.getElementById("import-file-input") as HTMLInputElement, new File(["א,ב,ג,ד\nרכב,\"12,500\",5.2%,640\n"], "loans.csv"));
+  await screen.findByText(/עוד לא מובנת/);
+  for (const [col, field] of [["א", "name"], ["ב", "currentBalance"], ["ג", "annualInterestRate"], ["ד", "monthlyPayment"]]) {
+    await user.selectOptions(screen.getByRole("combobox", { name: col }), field);
   }
-  await user.click(screen.getByRole("button", { name: "אשר מיפוי" }));
-  await user.click(screen.getByRole("button", { name: "ייבא הלוואות" }));
+  await user.click(screen.getByRole("button", { name: "המשך לבדיקה" }));
+  await user.click(screen.getByRole("button", { name: /ייבא 1/ }));
   await waitFor(() => expect(save).toHaveBeenCalled());
   expect(save.mock.calls[0][0].map((l) => l.name)).toEqual(["קיימת", "רכב"]);
   expect(save.mock.calls[0][0][1]).toMatchObject({ currentBalance: 12500, annualInterestRate: 5.2, monthlyPayment: 640 });
+});
+
+test("a file with two variable-rate tables saves both, with every row, without any AI", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch");
+  const { save, user } = setup([]);
+  await openFile(user, `מסלול פריים\n${H}\n${track(12000, [6, 6, 5, 5, 5, 7])}\n\nמסלול משתנה\n${H}\n${track(24000, [4, 4, 4, 3, 3, 3, 3, 3])}\n`);
+  await user.click(await screen.findByRole("button", { name: "המשך לבדיקה" }));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getAllByText(/ריבית משתנה, בין/)).toHaveLength(2);
+  await user.click(screen.getByRole("button", { name: /ייבא 2/ }));
+  await waitFor(() => expect(save).toHaveBeenCalled());
+  const saved = save.mock.calls[0][0];
+  expect(saved.map((l) => [l.name, l.importedSchedule!.length, l.useSchedule])).toEqual([["מסלול פריים", 6, true], ["מסלול משתנה", 8, true]]);
+  expect(fetch).not.toHaveBeenCalled();
+
+  // The loan's own page shows the bank's table, and a change by hand stops following it.
+  await user.click(screen.getByText("מסלול פריים"));
+  expect(screen.getByText(/החישובים הולכים לפיה/)).toBeTruthy();
+  const payment = screen.getByDisplayValue(String(saved[0].monthlyPayment));
+  await user.clear(payment);
+  await user.type(payment, "5000");
+  await user.click(screen.getByRole("button", { name: "שמור שינויים" }));
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+  expect(save.mock.calls[1][0][0]).toMatchObject({ useSchedule: false, monthlyPayment: 5000 });
+  expect(save.mock.calls[1][0][0].importedSchedule).toHaveLength(6);
+});
+
+test("nothing is imported in part until the person confirms having seen what is missing", async () => {
+  const { save, user } = setup([]);
+  await openFile(user, `פריים\n${H}\n${track(12000, [6, 6, 6, 6, 6, 6]).split("\n").slice(0, 4).join("\n")}\n`);
+  await user.click(await screen.findByRole("button", { name: "המשך לבדיקה" }));
+  expect(screen.getByText(/הטבלה נגמרת ביתרה/)).toBeTruthy();
+  const button = screen.getByRole("button", { name: /ייבא 1/ }) as HTMLButtonElement;
+  expect(button.disabled).toBe(true);
+  await user.click(screen.getByLabelText(/ראיתי מה לא נקרא/));
+  expect(button.disabled).toBe(false);
+  await user.click(button);
+  await waitFor(() => expect(save).toHaveBeenCalled());
+});
+
+test("a bank's web page called xls is read, and a PDF without AI says why", async () => {
+  const { user } = setup([]);
+  const rows = track(12000, [6, 6, 5]).split("\n").map((r) => `<tr>${r.split(",").map((c) => `<td>${c}</td>`).join("")}</tr>`).join("");
+  await openFile(user, `<html><body><div>מסלול פריים</div><table><tr>${H.split(",").map((h) => `<th>${h}</th>`).join("")}</tr>${rows}</table></body></html>`, "bank.xls");
+  expect(await screen.findByText(/3 שורות/)).toBeTruthy();
+  expect(screen.getByText("מסלול פריים")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "קובץ אחר" }));
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ error: "NO_API_KEY" }));
+  await user.upload(document.getElementById("import-file-input") as HTMLInputElement, new File(["%PDF"], "a.pdf"));
+  expect((await screen.findByRole("alert")).textContent).toContain("עדיין לא מחוברת");
 });

@@ -1,4 +1,5 @@
 import type { Loan } from "@/types";
+import { dueIn, termsOf } from "./schedule";
 
 export function calcMonthlyInterest(balance: number, annualRate: number): number {
   return (balance * annualRate) / 100 / 12;
@@ -9,14 +10,17 @@ export const NEVER = 999;
 
 /** Pays one loan alone to the end. finished is false when the payment does not cover the interest. */
 function payAlone(loan: Loan): { months: number; interest: number; finished: boolean } {
+  const terms = termsOf(loan);
   let balance = loan.currentBalance;
   let interest = 0;
   let months = 0;
   while (balance > 0.005 && months < MAX_MONTHS) {
-    const i = calcMonthlyInterest(balance, loan.annualInterestRate);
-    if (loan.monthlyPayment <= i) return { months: 0, interest: 0, finished: false };
-    interest += i;
-    balance = balance + i - Math.min(loan.monthlyPayment, balance + i);
+    const t = terms(months + 1);
+    const due = dueIn(t, balance);
+    // With a fixed payment that doesn't cover the interest it never ends. A bank table can have such months.
+    if (due.own <= due.interest && !loan.useSchedule) return { months: 0, interest: 0, finished: false };
+    interest += due.interest;
+    balance = balance + due.interest - due.own;
     months++;
   }
   return { months, interest, finished: balance <= 0.005 };

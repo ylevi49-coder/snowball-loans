@@ -1,11 +1,13 @@
 import type { Loan, PayoffPlan, MonthlyAction, ActionItem, SimMonthRow, PayoffStrategy } from "@/types";
-import { calcMonthlyInterest, MAX_MONTHS } from "./loanEngine";
+import { MAX_MONTHS } from "./loanEngine";
+import { dueIn, termsOf, type Terms } from "./schedule";
 import { addMonths, today } from "./utils";
 
 const PAID = 0.005;
 
 interface LoanState {
   loan: Loan;
+  terms: (month: number) => Terms;
   balance: number;
   paidOffMonth: number; // 0 while open
   totalInterest: number;
@@ -44,13 +46,13 @@ function simulate(sorted: Loan[], extraMonthly: number, strategy: PayoffStrategy
   const pool = strategy !== "baseline";
   const states: LoanState[] = sorted.map((loan) => ({
     loan,
+    terms: termsOf(loan),
     balance: loan.currentBalance,
     paidOffMonth: 0,
     totalInterest: 0,
     totalPaid: 0,
     rows: [],
   }));
-  const budget = sorted.reduce((s, l) => s + l.monthlyPayment, 0) + extraMonthly;
   const monthlyActions: MonthlyAction[] = [];
   const startDate = today();
 
@@ -59,10 +61,13 @@ function simulate(sorted: Loan[], extraMonthly: number, strategy: PayoffStrategy
     if (open.length === 0) break;
     const date = addMonths(startDate, month - 1);
 
-    const due = open.map((s) => s.balance + calcMonthlyInterest(s.balance, s.loan.annualInterestRate));
-    const pays = open.map((s, i) => Math.min(s.loan.monthlyPayment, due[i]));
-    const own = [...pays];
+    // With a bank table the rate and the payment can be different every month.
+    const own = open.map((s) => dueIn(s.terms(month), s.balance));
+    const due = open.map((s, i) => s.balance + own[i].interest);
+    const pays = own.map((o) => o.own);
+    const freed = states.filter((s) => s.paidOffMonth > 0).reduce((t, s) => t + s.terms(month).payment, 0);
     if (pool) {
+      const budget = open.reduce((t, s) => t + s.terms(month).payment, 0) + freed + extraMonthly;
       let left = budget - pays.reduce((a, b) => a + b, 0);
       for (let i = 0; i < open.length && left > PAID; i++) {
         const add = Math.min(left, due[i] - pays[i]);
@@ -73,10 +78,10 @@ function simulate(sorted: Loan[], extraMonthly: number, strategy: PayoffStrategy
 
     const openedWith = open.map((s) => s.balance);
     const actions: ActionItem[] = open.map((s, i) => {
-      const interest = due[i] - s.balance;
+      const interest = own[i].interest;
       const payment = pays[i];
       const newBalance = due[i] - payment < PAID ? 0 : due[i] - payment;
-      const isExtra = payment - own[i] > PAID;
+      const isExtra = payment - own[i].own > PAID;
       s.balance = newBalance;
       s.totalInterest += interest;
       s.totalPaid += payment;
@@ -91,12 +96,13 @@ function simulate(sorted: Loan[], extraMonthly: number, strategy: PayoffStrategy
       date,
       actions,
       totalPayment: actions.reduce((s, a) => s + a.payment, 0),
-      freedAmount: pool ? states.filter((s) => s.paidOffMonth > 0).reduce((s, x) => s + x.loan.monthlyPayment, 0) : 0,
+      freedAmount: pool ? states.filter((s) => s.paidOffMonth > 0).reduce((t, s) => t + s.terms(month).payment, 0) : 0,
       activeLoans: states.filter((s) => s.paidOffMonth === 0).map((s) => s.loan.id),
     });
 
-    // Nothing went down this month and nothing was freed, so nothing ever will.
-    if (open.every((s, i) => s.balance >= openedWith[i])) break;
+    // Nothing went down this month and the terms no longer change, so nothing ever will.
+    const steady = open.every((s) => !s.loan.useSchedule || month >= (s.loan.importedSchedule?.length ?? 0));
+    if (steady && open.every((s, i) => s.balance >= openedWith[i])) break;
   }
 
   const unpaid = states.filter((s) => s.paidOffMonth === 0);

@@ -31,8 +31,9 @@ const loan = z.object({
         annualRate: optNum,
       })
     )
-    .max(1000)
+    .max(1200)
     .optional(),
+  useSchedule: z.boolean().optional(),
 });
 
 const loansSchema = z
