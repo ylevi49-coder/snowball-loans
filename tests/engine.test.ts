@@ -241,3 +241,140 @@ test("a loan has the same end everywhere, and gets no extra money before it star
   expect(first.date.slice(0, 7) >= "2026-08").toBe(true);
   expect(atToday({ ...soon, status: "frozen" }, "2027-05-01").currentBalance).toBe(soon.currentBalance);
 });
+
+/* ── Optional: one-time payment, grace, early payment fees, prime and index ── */
+
+const pay = (b: number, yearly: number, n: number) => (yearly === 0 ? b / n : (b * yearly) / 1200 / (1 - (1 + yearly / 1200) ** -n));
+const free = (loans: Loan[], extra: number, options = {}) => runPayoffSimulation(loans, extra, "snowball", [], options);
+
+test("without the new fields nothing changes", () => {
+  const all = [loan("a", 50000, 5, 900, { rateType: "prime" }), table("b", bank(80000, 60)), loan("c", 9000, 9, 400, { rateType: "cpi" })];
+  expect(free(all, 500, { primeChange: 0, indexYearly: 0, oneTime: { amount: 0, month: "2026-05" } })).toEqual(free(all, 500));
+  expect(free(all, 500)).toMatchObject({ totalFees: 0, oneTimeLeft: 0 });
+});
+
+test("a one-time payment goes in by the order, and moves on when a loan ends", () => {
+  const a = loan("a", 2000, 0, 100);
+  const b = loan("b", 10000, 0, 1000);
+  const p = free([a, b], 0, { oneTime: { amount: 5000, month: "2026-04" } }); // the third payment
+  expect(p.monthlyActions[2].actions.map((x) => [x.loanId, x.payment])).toEqual([["a", 1800], ["b", 4300]]);
+  expect(p.totalMonths).toBe(7);
+  expect(p.oneTimeLeft).toBe(0);
+  expect(free([a], 0, { oneTime: { amount: 5000, month: "2026-04" } }).oneTimeLeft).toBe(3300);
+  for (const month of ["2025-12", "2040-01"]) expect(free([a, b], 0, { oneTime: { amount: 5000, month } })).toMatchObject({ oneTimeLeft: 5000, totalMonths: free([a, b], 0).totalMonths });
+});
+
+test("grace with a known end: only interest, or nothing and the debt grows", () => {
+  const full = pay(100000, 6, 24);
+  const g = loan("g", 100000, 6, full + 0.005, { status: "grace", graceEnd: "2027-02-10" }); // payments from month 13
+  const p = runBaselineSimulation([g]);
+  expect(p.totalMonths).toBe(36);
+  expect(p.monthlyActions.slice(0, 12).every((m) => Math.abs(m.totalPayment - 500) < 1e-6)).toBe(true);
+  expect(p.totalInterest).toBeCloseTo(12 * 500 + full * 24 - 100000, -1);
+  const grown = 100000 * 1.005 ** 12;
+  const n = loan("n", 100000, 6, pay(grown, 6, 24) + 0.005, { status: "grace", graceEnd: "2027-02-10", gracePays: "nothing" });
+  expect(runBaselineSimulation([n])).toMatchObject({ totalMonths: 36 });
+  expect(runBaselineSimulation([n]).monthlyActions[11].actions[0].balance).toBeCloseTo(grown, 4);
+  expect([totalMonthlyPayment([g]), totalMonthlyPayment([n])]).toEqual([500, 0]);
+  expect(calcRemainingMonths(g)).toBe(36);
+  expect(runBaselineSimulation([{ ...g, graceEnd: undefined }]).totalMonths).toBe(0);
+});
+
+test("a typed balance in grace moves on by what is really paid", () => {
+  const g = loan("g", 100000, 6, 5000, { status: "grace", graceEnd: "2026-01-20", balanceDate: "2025-10-25" }); // one of three payments is full
+  expect(movedOn({ ...g, graceEnd: "2026-03-20" })).toBeNull();
+  expect(movedOn(g)).toMatchObject({ status: "active", currentBalance: 95500, balanceDate: "2026-01-25" });
+  expect(movedOn({ ...g, gracePays: "nothing" })!.currentBalance).toBeCloseTo(100000 * 1.005 ** 3 - 5000, 1);
+});
+
+test("a change in the prime rate moves the payment and keeps the end", () => {
+  const flat = loan("f", 200000, 5, pay(200000, 5, 120), { rateType: "prime" });
+  const p = runBaselineSimulation([flat], undefined, { primeChange: 1.5 });
+  expect(p.monthlyActions[0].totalPayment).toBeCloseTo(pay(200000, 6.5, 120), 6);
+  expect(p.monthlyActions[118].actions[0].balance).toBeGreaterThan(0);
+  expect(p.totalInterest).toBeCloseTo(pay(200000, 6.5, 120) * 120 - 200000, -1);
+  for (const kind of [{}, { end: "bullet" as const }]) {
+    const t = { ...table("t", bank(200000, 60, { rate: () => 6, ...kind })), rateType: "prime" as const };
+    const higher = table("t", bank(200000, 60, { rate: () => 7.25, ...kind }));
+    const [a, b] = [runBaselineSimulation([t], undefined, { primeChange: 1.25 }), runBaselineSimulation([higher])];
+    expect(a.totalMonths).toBe(b.totalMonths);
+    expect(Math.abs(a.totalInterest - b.totalInterest)).toBeLessThanOrEqual(2);
+  }
+  expect(runBaselineSimulation([{ ...flat, rateType: "variable" }], undefined, { primeChange: 1.5 })).toEqual(runBaselineSimulation([flat]));
+});
+
+test("a rising index lifts the debt and the payments together", () => {
+  const f = 1.03 ** (1 / 12);
+  for (const l of [loan("c", 100000, 4, pay(100000, 4, 48) + 0.001, { rateType: "cpi" }), { ...table("c", bank(100000, 48, { rate: () => 4 })), rateType: "cpi" as const }]) {
+    const p = runBaselineSimulation([l], undefined, { indexYearly: 3 });
+    expect(p.totalMonths).toBe(48);
+    const expected = Array.from({ length: 48 }, (_, i) => pay(100000, 4, 48) * f ** (i + 1)).reduce((a, b) => a + b, 0);
+    expect(Math.abs(p.totalPaid - expected)).toBeLessThan(5);
+    expect(p.totalPaid).toBeCloseTo(100000 + p.totalInterest + p.totalOther, -1);
+  }
+});
+
+test("early payment fees and the smallest allowed payment", () => {
+  const plain = loan("a", 100000, 6, 2000);
+  const p = free([{ ...plain, prepayFee: 60, prepayPercent: 0.1 }], 1000);
+  const rows = p.loanResults[0].monthlyRows;
+  const paidFee = rows.reduce((t, r) => t + (r.fee ?? 0), 0);
+  expect(p.totalFees).toBe(Math.round(paidFee));
+  expect(p.totalOther).toBe(p.totalFees);
+  expect(rows.every((r) => Math.abs(r.payment - r.principal - r.interest - r.other) < 1e-6)).toBe(true);
+  // A fee for each payment makes it cheaper to pay once in a few months, and never every month here.
+  expect(rows.filter((r) => r.fee).length).toBeLessThan(rows.length / 2);
+  expect(p.totalPaid).toBeLessThan(runBaselineSimulation([plain]).totalPaid);
+  // With a minimum the money is kept aside until it is enough.
+  const m = free([{ ...plain, prepayMinPercent: 10 }], 1000);
+  const first = m.monthlyActions.findIndex((a) => a.actions[0].isExtra);
+  expect(m.monthlyActions[first - 1].kept).toBe(first * 1000);
+  const r = m.loanResults[0].monthlyRows[first];
+  expect((first + 1) * 1000).toBeGreaterThanOrEqual((r.balance + (first + 1) * 1000) * 0.1);
+  expect(first * 1000).toBeLessThan((r.balance + (first + 1) * 1000) * 0.1 + 300);
+  // Without interest nothing is saved, and with a high fee less than nothing.
+  for (const l of [{ ...plain, annualInterestRate: 0, prepayFee: 60 }, { ...plain, prepayPercent: 40 }]) {
+    expect(free([l], 1000, { oneTime: { amount: 9000, month: "2026-03" } })).toMatchObject({ totalPaid: runBaselineSimulation([l]).totalPaid, totalFees: 0, oneTimeLeft: 9000 });
+  }
+  // Every shekel set aside is used or was not needed any more.
+  const spent = m.monthlyActions.reduce((t, a) => t + a.totalPayment, 0);
+  expect(spent).toBeLessThanOrEqual(m.totalMonths * 3000 + 1e-6);
+});
+
+test("money that one loan can't take yet goes where it saves the most", () => {
+  const big = loan("mortgage", 900000, 5, 6000, { prepayMinPercent: 10 });
+  const car = loan("car", 60000, 4.9, 1500);
+  const p = runPayoffSimulation([big, car], 1000, "avalanche");
+  expect(p.monthlyActions[0].actions.find((a) => a.loanId === "car")!.isExtra).toBe(true);
+  expect(p.totalPaid).toBeLessThanOrEqual(free([big, car], 1000).totalPaid);
+});
+
+test("the index in grace, before a loan starts, and beside a loan that is paid sooner", () => {
+  const up = { indexYearly: 3 };
+  const f = 1.03 ** (1 / 12);
+  const total = (l: Loan, others: Loan[] = []) => runBaselineSimulation([l, ...others], undefined, up).loanResults.find((r) => r.loanId === l.id)!;
+  const months = (n: number, first: number, amount: number) => Array.from({ length: n }, (_, i) => amount * f ** (first + i)).reduce((a, b) => a + b, 0);
+  const full = pay(100000, 4, 120);
+  const g = loan("g", 100000, 4, full + 0.001, { rateType: "cpi", status: "grace", graceEnd: "2028-02-10" });
+  const r = total(g);
+  expect(r.paidOffMonth).toBe(144);
+  expect(r.monthlyRows[23].balance).toBeCloseTo(100000 * 1.03 ** 2, 2);
+  expect(Math.abs(r.totalPaid - months(24, 1, 100000 * 0.04 / 12) - months(120, 25, full))).toBeLessThan(5);
+  const t = (from: string) => ({ ...table("t", bank(100000, 120, { rate: () => 4, from })), rateType: "cpi" as const });
+  for (const from of ["2026-02-10", "2026-05-10", "2027-01-10"]) expect(Math.abs(total(t(from)).totalPaid - months(120, 1, full))).toBeLessThan(5);
+  const sooner = table("s", bank(2000, 6, { from: "2026-02-01" }));
+  expect(Math.abs(total(t("2026-03-01"), [sooner]).totalPaid - months(120, 1, full))).toBeLessThan(5);
+});
+
+test("a prime change also covers a first quarter that is still ahead", () => {
+  const t = (rate: number) => table("t", bank(400000, 40, { rate: () => rate, step: 3, from: "2026-04-20" }));
+  const a = runBaselineSimulation([{ ...t(6), rateType: "prime" }], undefined, { primeChange: 2 });
+  const b = runBaselineSimulation([t(8)]);
+  expect(Math.abs(a.totalPaid - b.totalPaid)).toBeLessThan(5);
+  expect(a.totalMonths).toBe(b.totalMonths);
+});
+
+test("one-time money that comes later this month joins the first payment", () => {
+  const p = free([loan("a", 10000, 0, 1000)], 0, { oneTime: { amount: 4000, month: "2026-01" } });
+  expect(p.monthlyActions[0].totalPayment).toBe(5000);
+});

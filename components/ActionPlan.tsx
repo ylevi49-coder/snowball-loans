@@ -12,9 +12,13 @@ interface ActionPlanProps {
   plan: PayoffPlan | null;
   strategyName: string;
   baseline?: PayoffPlan | null;
+  /** The assumptions on prime and index in words. */
+  assumed?: string;
+  /** Did the person fill in fees for early payments? */
+  feesKnown?: boolean;
 }
 
-export function ActionPlan({ plan, strategyName, baseline }: ActionPlanProps) {
+export function ActionPlan({ plan, strategyName, baseline, assumed = "", feesKnown = false }: ActionPlanProps) {
   const [expandedMonths, setExpandedMonths] = useState<Set<number>>(new Set([1]));
   const [showAll, setShowAll] = useState(false);
 
@@ -130,7 +134,7 @@ export function ActionPlan({ plan, strategyName, baseline }: ActionPlanProps) {
     ${ends
       ? `<span>${months(plan.totalMonths)}</span><span>ריבית כוללת: ${formatCurrency(plan.totalInterest)}</span><span>סיום: ${formatDate(plan.payoffDate)}</span>`
       : `<span>בתשלומים האלה לא ייגמרו: ${escapeHtml(plan.unpaidLoans.join(", "))}</span>`}
-    <span>לא כולל עמלות פירעון מוקדם</span>
+    <span>${feesKnown ? `עמלות פירעון מוקדם שמולאו: ${formatCurrency(plan.totalFees)}` : "לא כולל עמלות פירעון מוקדם"}</span>${assumed ? `<span>בהנחה של ${escapeHtml(assumed)}</span>` : ""}
   </div>
   <table>
     <thead>
@@ -192,6 +196,8 @@ export function ActionPlan({ plan, strategyName, baseline }: ActionPlanProps) {
           ))}
         </div>
 
+        {assumed && <p className="mb-3 text-sm text-slate-700">בהנחה של {assumed}.</p>}
+        {plan.totalFees > 0 && <p className="mb-3 text-sm text-slate-700">עמלות פירעון מוקדם בתוכנית: <strong>{formatCurrency(plan.totalFees)}</strong>.</p>}
         {/* חיסכון לעומת בסיס */}
         {saved && saved.interest > 0 && (
           <div className="flex flex-wrap items-center gap-3 mb-4 p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-sm">
@@ -288,7 +294,7 @@ export function ActionPlan({ plan, strategyName, baseline }: ActionPlanProps) {
                           <Banknote size={14} className={item.isExtra ? "text-blue-500" : "text-slate-500"} />
                           <div>
                             <p className="font-medium text-slate-700 text-sm">{item.loanName}</p>
-                            <p className="text-xs text-slate-500">{item.isExtra && "כולל תשלום נוסף. "}קרן: {formatCurrency(item.principal)}, ריבית: {formatCurrency(item.interest)}</p>
+                            <p className="text-xs text-slate-500">{item.isExtra && "כולל תשלום נוסף. "}קרן: {formatCurrency(item.principal)}, ריבית: {formatCurrency(item.interest)}{item.fee ? `, עמלת פירעון: ${formatCurrency(item.fee)}` : ""}</p>
                           </div>
                         </div>
                         <div className="text-right">
@@ -297,6 +303,7 @@ export function ActionPlan({ plan, strategyName, baseline }: ActionPlanProps) {
                         </div>
                       </div>
                     ))}
+                    {action.kept >= 1 && <p className="text-xs text-slate-600">נשמרים בצד {formatCurrency(action.kept)}, עד שיהיה כדאי או אפשר לפרוע בהם.</p>}
                     {action.actions.some((a) => a.note) && (
                       <div className="mt-2 p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg">
                         {action.actions.filter((a) => a.note).map((a) => (

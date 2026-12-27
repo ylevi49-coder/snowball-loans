@@ -282,3 +282,55 @@ test("a second file without a title is a new loan, and a missing rate has to be 
   await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
   expect(save.mock.calls[1][0][2]).toMatchObject({ name: "רכב", annualInterestRate: 7.5 });
 });
+
+test("one-time payment and assumptions: off until filled in, always shown, kept on the device", async () => {
+  const { user } = setup([loan("a", { rateType: "prime" }), loan("b", { currentBalance: 60000 })]);
+  expect(screen.queryByText(/התוכנית כוללת/)).toBeNull();
+  await user.type(screen.getByLabelText("תשלום חד פעמי (₪)"), "5000");
+  expect(screen.getByText(/צריך לבחור מתי הוא מגיע/)).toBeTruthy();
+  const soon = new Date(Date.now() + 200 * 86_400_000).toISOString().slice(0, 10);
+  await user.type(screen.getByLabelText("מתי הוא מגיע"), soon);
+  await user.type(screen.getByLabelText("שינוי בריבית הפריים (%)"), "-1");
+  await user.type(screen.getByLabelText("עליית המדד בשנה (%)"), "3");
+  await waitFor(() => expect(screen.getByText(/התוכנית כוללת/).textContent).toMatch(/5,000.*ירידה של 1% בפריים ועלייה של 3% בשנה במדד/));
+  expect(screen.getByText(/השינוי בפריים מחושב ב: a\./)).toBeTruthy();
+  expect(screen.getByText(/אף הלוואה לא מסומנת כצמודה למדד/)).toBeTruthy();
+  expect(JSON.parse(localStorage.getItem("test")!).extras).toMatchObject({ onceAmount: "5000", onceDate: soon, prime: "-1", index: "3" });
+  cleanup();
+  const again = setup([loan("a")]);
+  expect(await screen.findByText(/התוכנית כוללת/)).toBeTruthy();
+  await again.user.click(screen.getByRole("button", { name: "בטל" }));
+  expect(screen.queryByText(/התוכנית כוללת/)).toBeNull();
+});
+
+test("a loan in grace joins the plan once its end is filled in, and fees are saved with the loan", async () => {
+  const { save, user } = setup([loan("a"), loan("לימודים", { status: "grace" })]);
+  expect(screen.getByText(/לא נכללות בתוכנית: לימודים/).textContent).toContain("מתי מתחיל התשלום המלא");
+  await user.click(screen.getByRole("button", { name: "הלוואות" }));
+  await user.click(screen.getByRole("button", { name: "עריכה של לימודים" }));
+  await user.type(screen.getByLabelText("התשלום המלא הראשון אחרי הגרייס"), "2090-01-10");
+  await user.selectOptions(screen.getByLabelText("מה משלמים בגרייס"), "nothing");
+  await user.type(screen.getByLabelText("עמלה קבועה לכל פירעון מוקדם (₪)"), "60");
+  await user.type(screen.getByLabelText("הסכום הקטן ביותר לפירעון (% מהיתרה)"), "10");
+  await user.click(screen.getByRole("button", { name: "שמור שינויים" }));
+  await waitFor(() => expect(save).toHaveBeenCalled());
+  const saved = save.mock.calls[0][0].find((l) => l.name === "לימודים")!;
+  expect(saved).toMatchObject({ status: "grace", graceEnd: "2090-01-10", gracePays: "nothing", prepayFee: 60, prepayMinPercent: 10, currentBalance: 10000 });
+  expect(saved.prepayPercent).toBeUndefined();
+  expect(screen.queryByText(/לא נכללות בתוכנית/)).toBeNull();
+  // Back to active: the grace period is gone and the fee stays.
+  await user.click(screen.getByText("לימודים"));
+  await user.selectOptions(screen.getByLabelText("סטטוס"), "active");
+  await user.click(screen.getByRole("button", { name: "שמור שינויים" }));
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+  const now = save.mock.calls[1][0].find((l) => l.name === "לימודים")!;
+  expect(now).toMatchObject({ status: "active", prepayFee: 60 });
+  expect(now.graceEnd).toBeUndefined();
+});
+
+test("the plan leaves a loan alone when its fee is higher than what is saved, and says so", async () => {
+  const { user } = setup([loan("a", { prepayPercent: 30 })]);
+  await user.clear(screen.getByLabelText("תשלום נוסף חודשי"));
+  await user.type(screen.getByLabelText("תשלום נוסף חודשי"), "300");
+  await waitFor(() => expect(screen.getByText(/לא משתלם לפרוע מוקדם את a/).textContent).toContain("הכסף הנוסף נשאר אצלך"));
+});

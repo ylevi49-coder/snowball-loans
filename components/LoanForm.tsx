@@ -7,6 +7,8 @@ import { today } from "@/lib/utils";
 import { Modal } from "./ui/modal";
 import { Button } from "./ui/button";
 import { Field, numberInput, statusOptions } from "./ui/field";
+import { GraceFields, MoreTerms, termsForm, termsOfForm, type TermsForm } from "./LoanTerms";
+import { scheduleOf } from "@/lib/schedule";
 
 interface LoanFormProps {
   open: boolean;
@@ -24,11 +26,13 @@ const formOf = (l: Loan): Form => ({
 
 export function LoanForm({ open, onClose, onSave, loan }: LoanFormProps) {
   const [form, setForm] = useState<Form>(EMPTY);
+  const [terms, setTerms] = useState<TermsForm>(termsForm());
   const [problem, setProblem] = useState("");
   const start = loan ? formOf(loan) : EMPTY;
 
   useEffect(() => {
     setForm(loan ? formOf(loan) : EMPTY);
+    setTerms(termsForm(loan));
     setProblem("");
   }, [loan, open]);
 
@@ -40,6 +44,7 @@ export function LoanForm({ open, onClose, onSave, loan }: LoanFormProps) {
     const base: Loan = loan ?? { id: crypto.randomUUID(), name: "", originalAmount: 0, ...numbers, status: "active", priority: 99, startDate: today(), balanceDate: today() };
     const next: Loan = {
       ...withNumbers(base, numbers),
+      ...termsOfForm(terms, form.status),
       name: form.name.trim() || "הלוואה חדשה",
       originalAmount: Number(form.originalAmount) || numbers.currentBalance,
       status: form.status,
@@ -57,8 +62,9 @@ export function LoanForm({ open, onClose, onSave, loan }: LoanFormProps) {
     </Field>
   );
 
+  const termsProps = { form: terms, status: form.status, hasTable: Boolean(loan && scheduleOf(loan)), onChange: setTerms };
   return (
-    <Modal open={open} onClose={onClose} title={loan ? "עריכת הלוואה" : "הוספת הלוואה"} unsaved={JSON.stringify(form) !== JSON.stringify(start)}>
+    <Modal open={open} onClose={onClose} title={loan ? "עריכת הלוואה" : "הוספת הלוואה"} unsaved={JSON.stringify([form, terms]) !== JSON.stringify([start, termsForm(loan)])}>
       <form onSubmit={handleSubmit} className="p-4 sm:p-6 space-y-4">
         <Field label="שם ההלוואה">
           {(p) => <input {...p} type="text" maxLength={200} value={form.name} placeholder="למשל: משכנתא, הלוואת רכב" onChange={(e) => set("name", e.target.value)} />}
@@ -68,9 +74,11 @@ export function LoanForm({ open, onClose, onSave, loan }: LoanFormProps) {
         {number("תשלום חודשי (₪)", "monthlyPayment")}
         {number("סכום מקורי (₪)", "originalAmount", "לא חובה.", false)}
         {loan?.useSchedule && <p className="text-xs text-slate-600">שינוי של הריבית או של התשלום יעצור את החישוב לפי הטבלה של הבנק.</p>}
-        <Field label="סטטוס" help={form.status === "grace" || form.status === "frozen" ? "ההלוואה נספרת בחוב הכולל, אבל לא נכנסת לתוכנית עד שתחזור להיות פעילה." : undefined}>
+        <Field label="סטטוס" help={form.status === "frozen" ? "ההלוואה נספרת בחוב הכולל, אבל לא נכנסת לתוכנית עד שתחזור להיות פעילה." : undefined}>
           {(p) => <select {...p} value={form.status} onChange={(e) => set("status", e.target.value)}>{statusOptions}</select>}
         </Field>
+        <GraceFields {...termsProps} />
+        <MoreTerms {...termsProps} />
         <Field label="הערות">
           {(p) => <textarea {...p} rows={2} maxLength={2000} value={form.notes} onChange={(e) => set("notes", e.target.value)} />}
         </Field>

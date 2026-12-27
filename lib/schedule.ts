@@ -1,4 +1,4 @@
-import type { ImportedPaymentRow, Loan } from "@/types";
+import type { Assumptions, ImportedPaymentRow, Loan } from "@/types";
 import { addMonths, monthsApart, periodsApart, today, wholeMonths } from "./utils";
 
 /** The bank's own payment table drives the calculation until the person changes the loan by hand. */
@@ -33,6 +33,8 @@ interface Step {
   fees: number;
   /** The table's last payment also takes the few shekels that rounding left over. */
   last: boolean;
+  /** A grace period in which only the interest is paid, whatever the balance is. */
+  onlyInterest?: boolean;
 }
 
 export interface Terms {
@@ -43,7 +45,7 @@ export interface Terms {
   cost(from: number, to: number): number;
   /** The first month in which the loan exists, so extra money can go to it. */
   opens: number;
-  /** The last month in which the terms still change. */
+  /** The last month in which the terms still change. With a rising index there is none. */
   settled: number;
 }
 
@@ -65,10 +67,23 @@ const usualPayment = (rows: ImportedPaymentRow[]) => rows[rows.length - 2]?.paym
 /** What a loan takes out of an ordinary month. A payment for a quarter is divided, and one big payment at the end is not monthly. */
 export function monthlyShare(loan: Loan): number {
   const rows = scheduleOf(loan);
-  if (!rows) return loan.monthlyPayment;
+  if (!rows) return inGrace(loan, addMonths(today(), 1)) ? graceShare(loan) : loan.monthlyPayment;
   const usual = usualPayment(rows);
   const isLast = rowOfDay(rows, today()) + 2 >= rows.length;
   return (isLast && loan.monthlyPayment > 2 * usual ? usual : loan.monthlyPayment) / spacing(rows);
+}
+
+/** A loan in grace is part of the plan once it is known when the full payments start. */
+export const graceKnown = (loan: Loan) => loan.status === "grace" && Boolean(loan.graceEnd);
+/** Is a payment in the month of this day still a grace payment? */
+const inGrace = (loan: Loan, day: string) => graceKnown(loan) && monthsApart(day, loan.graceEnd!) > 0;
+const graceShare = (loan: Loan) => (loan.gracePays === "nothing" ? 0 : (loan.currentBalance * loan.annualInterestRate) / 1200);
+
+/** The balance after some monthly payments since a day, with the grace period when there is one. */
+export function balanceSince(loan: Loan, balance: number, from: string, months: number): number {
+  const waits = Math.min(months, graceKnown(loan) ? Math.max(0, monthsApart(from, loan.graceEnd!) - 1) : loan.status === "grace" || loan.status === "frozen" ? months : 0);
+  const grown = graceKnown(loan) && loan.gracePays === "nothing" ? balance * (1 + loan.annualInterestRate / 1200) ** waits : balance;
+  return balanceAfter(grown, loan.annualInterestRate, loan.monthlyPayment, months - waits);
 }
 
 /** The balance after a number of monthly payments. When the payment doesn't cover the interest, the debt grows. */
@@ -119,51 +134,127 @@ function rowStep(rows: ImportedPaymentRow[], i: number, yearlyRate: number): Ste
   return { growth, interest, payment, fees, last: i === rows.length - 1 && (r.balance ?? 0) < 1 };
 }
 
+/** Months that one row of a table covers. */
+const periodOf = (rows: ImportedPaymentRow[], i: number) => (i > 0 && rows[i].date && rows[i - 1].date ? Math.max(1, periodsApart(rows[i - 1].date!, rows[i].date!)) : i > 0 ? 1 : spacing(rows));
+
+/** The payment that ends a loan in this many months. */
+const paymentFor = (balance: number, growth: number, months: number) => (Math.abs(growth) < 1e-12 ? balance / months : (balance * growth) / (1 - (1 + growth) ** -months));
+
+/**
+ * A change in the prime rate moves the payment and not the end of the loan, so the payments are calculated again.
+ * Equal payments stay equal, and otherwise the same share of the balance is paid off as in the table.
+ */
+function withPrime(rows: ImportedPaymentRow[], from: number, steps: Step[], opened: number, delta: number): Step[] {
+  let was = opened;
+  let now = opened;
+  return steps.map((s, k) => {
+    const months = periodOf(rows, from + k);
+    const by = Math.max(-s.interest, (delta / 1200) * months);
+    const growth = s.growth + by;
+    const left = steps.length - k;
+    const paidOff = was > 0 ? (s.payment - was * s.growth) / was : 0;
+    const equal = Math.abs(s.payment - paymentFor(was, s.growth, left)) <= 1 + 0.005 * s.payment;
+    const payment = s.payment === 0 ? 0 : s.last ? now * (1 + growth) : equal ? paymentFor(now, growth, left) : Math.max(0, now * (growth + paidOff));
+    was = was * (1 + s.growth) - s.payment;
+    now = now * (1 + growth) - payment;
+    return { ...s, growth, interest: s.interest + by, payment };
+  });
+}
+
+/** Does the table already count on a rising index? Then the assumption is not added to it again. */
+export function countsIndex(rows: ImportedPaymentRow[]): boolean {
+  const known = rows.flatMap((r, i) => {
+    const open = i > 0 ? rows[i - 1].balance : undefined;
+    return open !== undefined && open > 100 && r.balance !== undefined && r.principal !== undefined ? [(r.balance + r.principal) / open - 1] : [];
+  });
+  return known.length > 0 && known.filter((x) => x > 1e-4).length > known.length * 0.6;
+}
+
+const monthOfIndex = (yearly: number) => (1 + yearly / 100) ** (1 / 12);
+
 /** Terms of a loan for each month of a plan. Month 1 is the month of the given first payment. */
-export function termsOf(loan: Loan, first: string, day = today()): Terms {
+export function termsOf(loan: Loan, first: string, assume: Assumptions = {}, day = today()): Terms {
   const rows = scheduleOf(loan);
+  const delta = loan.rateType === "prime" ? assume.primeChange ?? 0 : 0;
+  const index = loan.rateType === "cpi" && !(rows && countsIndex(rows)) ? monthOfIndex(assume.indexYearly ?? 0) : 1;
   if (!rows) {
     // A month's interest comes with the first payment, so it is a month from now also when the plan starts earlier.
     const wait = monthsApart(first, addMonths(day, 1));
-    const steps = [flatStep(loan.annualInterestRate, loan.monthlyPayment)];
-    return { steps: (m) => (m > wait ? steps : []), budget: (m) => (m > wait ? loan.monthlyPayment : 0), cost: () => loan.annualInterestRate, opens: 1, settled: wait };
+    const full = Math.max(wait, graceKnown(loan) ? monthsApart(first, loan.graceEnd!) : 0); // full payments come after this month
+    const grace = full - wait;
+    const pays = loan.gracePays !== "nothing";
+    const yearly = Math.max(0, loan.annualInterestRate + delta);
+    let payment = loan.monthlyPayment;
+    if (yearly !== loan.annualInterestRate) {
+      const [was, now] = [loan.annualInterestRate / 1200, yearly / 1200];
+      const atEnd = (g: number) => loan.currentBalance * (pays ? 1 : (1 + g) ** grace);
+      const covered = (atEnd(was) * was) / payment;
+      // How many payments it takes today. A loan that never ends keeps its payment.
+      if (covered < 1) payment = paymentFor(atEnd(now), now, was === 0 ? atEnd(was) / payment : -Math.log(1 - covered) / Math.log(1 + was));
+    }
+    const plain = flatStep(yearly, payment);
+    const linked = (m: number): Step => (index === 1 ? plain : { ...plain, growth: (1 + plain.growth) * index - 1, interest: plain.interest * index, payment: payment * index ** (m - wait) });
+    const fullSteps = [plain];
+    return {
+      steps: (m) => (m <= wait ? [] : m <= full ? [{ ...linked(m), payment: 0, onlyInterest: pays }] : index === 1 ? fullSteps : [linked(m)]),
+      budget: (m) => (m <= wait ? 0 : m <= full ? (pays ? (loan.currentBalance * index ** (m - wait) * yearly) / 1200 : 0) : linked(m).payment),
+      cost: () => ((1 + plain.growth) * index - 1) * 1200,
+      opens: 1,
+      settled: index === 1 ? full : Infinity,
+    };
   }
 
   const usual = usualPayment(rows);
   const gap = spacing(rows);
+  // The usual payment when it has to be calculated again: the one before the last.
+  let lastUsual = usual;
   const table: Step[][] = [];
   const budgets: number[] = [];
   const from = rowOfDay(rows, day) + 1;
+  let ownSteps: Step[] = [];
+  let turned = loan.annualInterestRate;
+  rows.forEach((r, i) => { turned = r.annualRate ?? turned; if (i >= from) ownSteps.push(rowStep(rows, i, turned)); });
+  if (delta !== 0) ownSteps = withPrime(rows, from, ownSteps, (from > 0 ? rows[from - 1].balance : openingBalance(rows)) ?? loan.currentBalance, delta);
+  if (delta !== 0 && ownSteps.length > 1) lastUsual = ownSteps[ownSteps.length - 2].payment + ownSteps[ownSteps.length - 2].fees;
   let rate = loan.annualInterestRate;
   let opens = 1;
+  let indexed = 0; // months of the index so far, the same for the debt and for the payments
   let filled = 0; // months that already have their steps
   for (let i = 0; i < rows.length; i++) {
     rate = rows[i].annualRate ?? rate;
     if (i < from) continue;
-    const step = rowStep(rows, i, rate);
+    let step = ownSteps[i - from];
     const at = Math.max(filled, rows[i].date ? monthsApart(first, rows[i].date!) + 1 : filled + 1, 1);
     // A loan that starts later has no interest before that.
     if (i === 0 && at > gap) { opens = at - gap; filled = opens; }
+    if (index !== 1) {
+      const period = periodOf(rows, i);
+      const since = index ** period;
+      indexed += period;
+      step = { ...step, growth: (1 + step.growth) * since - 1, interest: step.interest * since, payment: step.payment * index ** indexed };
+    }
     // Payments every three months: the interest is spread over the months before each one.
     const share = at > filled ? at - filled : 1;
     const growth = (1 + step.growth) ** (1 / share) - 1;
     const part = step.growth === 0 ? step.interest / share : (growth * step.interest) / step.growth;
     for (let k = 1; k < share; k++) table[filled + k - 1] = [{ growth, interest: part, payment: 0, fees: 0, last: false }];
     (table[at - 1] ??= []).push({ ...step, growth, interest: part });
-    budgets[at - 1] = (budgets[at - 1] ?? 0) + (i === rows.length - 1 ? usual : rows[i].payment ?? 0);
+    budgets[at - 1] = (budgets[at - 1] ?? 0) + (i === rows.length - 1 ? lastUsual * index ** indexed : step.payment + step.fees);
     filled = at;
   }
   // After the table ends the usual payment goes on.
-  const after = [flatStep(rate, usual / gap)];
+  const later = flatStep(Math.max(0, rate + delta), lastUsual / gap);
+  const after = (m: number): Step[] => [index === 1 ? later : { ...later, growth: (1 + later.growth) * index - 1, interest: later.interest * index, payment: later.payment * index ** (m - filled + indexed) }];
+  const afterSteps = after(0);
   const upTo = [0]; // growth of all months so far
   for (let m = 1; m <= filled; m++) upTo[m] = upTo[m - 1] + (table[m - 1] ?? []).reduce((t, s) => t + s.growth, 0);
-  const grown = (m: number) => (m <= filled ? upTo[m] : upTo[filled] + ((m - filled) * rate) / 1200);
+  const grown = (m: number) => (m <= filled ? upTo[m] : upTo[filled] + (m - filled) * afterSteps[0].growth);
   return {
-    steps: (month) => (month > filled ? after : table[month - 1] ?? []),
-    budget: (month) => (month > filled ? usual / gap : budgets[month - 1] ?? 0),
+    steps: (month) => (month > filled ? (index === 1 ? afterSteps : after(month)) : table[month - 1] ?? []),
+    budget: (month) => (month > filled ? (lastUsual / gap) * index ** (month - filled + indexed) : budgets[month - 1] ?? 0),
     cost: (a, b) => ((grown(Math.max(a, b)) - grown(a - 1)) / (Math.max(a, b) - a + 1)) * 1200,
     opens,
-    settled: filled,
+    settled: index === 1 ? filled : Infinity,
   };
 }
 
@@ -181,7 +272,7 @@ export function payOwn(steps: Step[], opened: number): MonthOfLoan {
     interest += balance * s.interest;
     grown += balance * s.growth;
     const due = balance * (1 + s.growth);
-    const own = s.last && due - s.payment <= 5 ? due : Math.min(s.payment, due);
+    const own = s.onlyInterest ? balance * s.interest : s.last && due - s.payment <= 5 ? due : Math.min(s.payment, due);
     balance = due - own;
     fees += s.fees;
     paid += own + s.fees;

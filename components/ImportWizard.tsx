@@ -152,13 +152,16 @@ export function ImportWizard({ open, existing, onClose, onImport }: Props) {
       const old = existing.find((e) => e.id === replaces);
       return {
         ...l,
+        // What the person filled in about the loan stays when its numbers are updated from a file.
+        ...(old && { prepayFee: old.prepayFee, prepayPercent: old.prepayPercent, prepayMinPercent: old.prepayMinPercent, graceEnd: old.graceEnd, gracePays: old.gracePays }),
+        rateType: old?.rateType === "prime" || old?.rateType === "cpi" ? old.rateType : l.rateType ?? old?.rateType,
         id: old?.id ?? crypto.randomUUID(),
         name: (l.name?.trim() || `הלוואה ${i + 1}`).slice(0, 200),
         originalAmount: limit(l.importedSchedule || !old ? l.originalAmount ?? l.currentBalance : old.originalAmount, 1e10),
         currentBalance: limit(l.currentBalance, 1e10),
         annualInterestRate: limit(l.annualInterestRate, 100),
         monthlyPayment: limit(l.monthlyPayment, 1e10),
-        status: l.status ?? old?.status ?? "active",
+        status: l.status ?? (l.useSchedule && old?.status === "grace" ? "active" : old?.status) ?? "active",
         priority: old?.priority ?? i,
         startDate: l.startDate || old?.startDate || today(),
         notes: (l.notes || old?.notes || "").slice(0, 2000),
@@ -286,7 +289,7 @@ export function ImportWizard({ open, existing, onClose, onImport }: Props) {
                   {rows && (
                     <p className="text-sm text-slate-600">
                       {count(rows.length, "תשלום אחד", "תשלומים")}{rows[0].date && rows[rows.length - 1].date ? `, מ${formatDate(rows[0].date)} עד ${formatDate(rows[rows.length - 1].date!)}` : ""}.
-                      {x.loan.rateType === "variable" && ` ריבית משתנה, בין ${x.loan.rateMin!.toFixed(2)}% ל-${x.loan.rateMax!.toFixed(2)}%${changes.length <= 12 ? ` (${count(changes.length, "שינוי אחד", "שינויים")})` : ""}.`}
+                      {x.loan.rateMin !== undefined && x.loan.rateMax! - x.loan.rateMin > 0.1 && ` ריבית משתנה, בין ${x.loan.rateMin!.toFixed(2)}% ל-${x.loan.rateMax!.toFixed(2)}%${changes.length <= 12 ? ` (${count(changes.length, "שינוי אחד", "שינויים")})` : ""}.`}
                     </p>
                   )}
                   {x.warnings.length > 0 && (

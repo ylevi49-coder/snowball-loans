@@ -1,29 +1,31 @@
 "use client";
 import { useMemo } from "react";
-import type { Loan, PayoffPlan } from "@/types";
+import type { Assumptions, Loan, PayoffPlan } from "@/types";
 import { Card } from "./ui/card";
 import { count, formatCurrency, months as monthsText } from "@/lib/utils";
 import { NEVER, payAlone, totalDebt, totalMonthlyPayment } from "@/lib/loanEngine";
-import { savings } from "@/lib/snowballEngine";
+import { inPlan, savings } from "@/lib/snowballEngine";
 import { TrendingDown, CreditCard, Percent, Calendar } from "lucide-react";
 
 interface DashboardProps {
   loans: Loan[];
   /** The first month of the plan, so that months mean the same everywhere. */
   start: string;
+  assume: Assumptions;
+  assumed: string;
   optimized: PayoffPlan | null;
   baseline: PayoffPlan | null;
   strategyName: string;
 }
 
-export function Dashboard({ loans, start, optimized, baseline, strategyName }: DashboardProps) {
-  const activeLoans = loans.filter((l) => l.status === "active" && l.currentBalance > 0);
-  const waiting = loans.filter((l) => l.status === "grace" || l.status === "frozen");
+export function Dashboard({ loans, start, assume, assumed, optimized, baseline, strategyName }: DashboardProps) {
+  const activeLoans = loans.filter(inPlan);
+  const waiting = loans.filter((l) => (l.status === "grace" || l.status === "frozen") && !inPlan(l));
   const debt = totalDebt(loans);
   const monthlyPayment = totalMonthlyPayment(loans);
   // Doesn't depend on the extra payment, so typing there stays fast.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const alone = useMemo(() => new Map(activeLoans.map((l) => [l.id, payAlone(l, start)])), [loans, start]);
+  const alone = useMemo(() => new Map(activeLoans.map((l) => [l.id, payAlone(l, start, assume)])), [loans, start, assume.primeChange, assume.indexYearly]);
   const interests = activeLoans.map((l) => alone.get(l.id)?.interest ?? null);
   const neverEnds = interests.filter((i) => i === null).length;
   const totalInterest = interests.reduce<number>((s, i) => s + (i ?? 0), 0);
@@ -41,7 +43,7 @@ export function Dashboard({ loans, start, optimized, baseline, strategyName }: D
       icon: <TrendingDown size={20} className="text-emerald-600" />,
       label: "תשלום חודשי",
       value: formatCurrency(monthlyPayment),
-      sub: "סך ההלוואות הפעילות",
+      sub: assumed ? "היום, לפני השינוי שהנחת" : "סך ההלוואות הפעילות",
       color: "border-emerald-200 bg-emerald-50",
     },
     {
@@ -55,7 +57,7 @@ export function Dashboard({ loans, start, optimized, baseline, strategyName }: D
       icon: <Calendar size={20} className="text-violet-600" />,
       label: optimized ? `חיסכון ב${strategyName}` : "חיסכון",
       value: saved && saved.interest > 0 ? formatCurrency(saved.interest) : "—",
-      sub: saved && saved.months > 0 ? `${monthsText(saved.months)} מוקדם יותר` : saved && saved.interest > 0 ? "באותו מועד סיום" : optimized ? "אין חיסכון להציג. אפשר להוסיף תשלום חודשי" : "בוחרים כדור שלג או מפולת כדי לראות",
+      sub: saved && saved.months > 0 ? `${monthsText(saved.months)} מוקדם יותר` : saved && saved.interest > 0 ? "באותו מועד סיום" : optimized ? "אין חיסכון להציג. אפשר לנסות תשלום נוסף" : "בוחרים כדור שלג או מפולת כדי לראות",
       color: "border-violet-200 bg-violet-50",
     },
   ];

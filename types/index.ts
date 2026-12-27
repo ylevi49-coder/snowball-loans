@@ -25,7 +25,26 @@ export interface Loan {
   balanceDate?: string;
   /** With a bank table: the real balance on balanceDate, after extra payments the table doesn't know. */
   ownBalance?: number;
+  /** In a grace period: the day of the first full payment after it. With it the loan is part of the plan. */
+  graceEnd?: string;
+  /** What is paid until then: only the interest, or nothing, and then the interest joins the debt. */
+  gracePays?: "interest" | "nothing";
+  /** Early payments: a fee in shekels for each one, a fee in percent of its amount, and the smallest one allowed in percent of the balance. */
+  prepayFee?: number;
+  prepayPercent?: number;
+  prepayMinPercent?: number;
 }
+
+/** What the person assumes about the future. Nothing changes when a field is empty. */
+export interface Assumptions {
+  /** How many percent the prime rate goes up from now, or down below 0. */
+  primeChange?: number;
+  /** Yearly change of the index in percent. */
+  indexYearly?: number;
+}
+
+/** Money that comes once, in the given month (YYYY-MM). */
+export interface OneTime { amount: number; month: string }
 
 export interface ImportedPaymentRow {
   date?: string;
@@ -56,6 +75,8 @@ export interface SimMonthRow {
   other: number;
   balance: number;
   isExtra: boolean;
+  /** Fee for an early payment this month. Part of other. */
+  fee?: number;
 }
 
 export interface PayoffPlan {
@@ -69,6 +90,10 @@ export interface PayoffPlan {
   totalMonths: number;
   totalPaid: number;
   payoffDate: string;
+  /** All fees for early payments. They are part of totalOther. */
+  totalFees: number;
+  /** Of the one-time payment, what no loan took. */
+  oneTimeLeft: number;
 }
 
 export interface MonthlyAction {
@@ -77,6 +102,8 @@ export interface MonthlyAction {
   actions: ActionItem[];
   totalPayment: number;
   freedAmount: number;
+  /** Money kept aside at the end of the month, until it is enough for the smallest early payment. */
+  kept: number;
   activeLoans: string[];
 }
 
@@ -89,5 +116,7 @@ export interface ActionItem {
   other: number;
   balance: number;
   isExtra: boolean;
+  /** Fee for an early payment this month. Part of other. */
+  fee?: number;
   note?: string;
 }

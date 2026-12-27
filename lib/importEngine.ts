@@ -431,6 +431,8 @@ function addTable({ all, b, columns: at, headerRows, title, sheetName, original,
 /* ───────────── Matching columns to fields ───────────── */
 
 const PRIME = /פריים|prime/i;
+/** The kind of interest that a track's own name tells. */
+const kindOf = (name = "") => (PRIME.test(name) ? ("prime" as const) : /צמוד/.test(name) && !/(לא|אינ[הו]|בלתי) צמוד/.test(name) ? ("cpi" as const) : undefined);
 const BEFORE = /לפני|פתיחה|תחיל/;
 
 /** Matches columns by their Hebrew names and by what is in them. Works without AI. */
@@ -568,6 +570,7 @@ export function buildLoans(file: ParsedFile, mappings: Mapping[]): ImportResult 
   }
   const names = new Map<string, number>();
   for (const { loan } of loans) {
+    loan.rateType = kindOf(loan.name) ?? loan.rateType;
     const n = (names.get(loan.name ?? "") ?? 0) + 1;
     names.set(loan.name ?? "", n);
     if (n > 1) loan.name = `${loan.name} (${n})`;
@@ -893,5 +896,6 @@ export function loansFromDocument(answer: DocumentAnswer): ImportResult {
       warnings,
     };
   });
+  for (const { loan } of loans) loan.rateType = kindOf(loan.name) ?? loan.rateType;
   return { loans, unread: answer.unread.map((text) => ({ where: "המסמך", text })) };
 }

@@ -52,7 +52,7 @@ test("two tracks with changing rates in one sheet both come in whole", () => {
     ["מסלול 1: פריים", 60, []], ["מסלול 2: משתנה כל 5", 120, []],
   ]);
   const a = loans[0].loan;
-  expect(a.rateType).toBe("variable");
+  expect([a.rateType, a.rateMin! < a.rateMax!]).toEqual(["prime", true]);
   expect(a.originalAmount).toBe(300000);
   expect(a.currentBalance).toBe(prime[14].balance); // 10 March 2026 is the 15th payment
   expect(a.annualInterestRate).toBeCloseTo(5.5, 1);

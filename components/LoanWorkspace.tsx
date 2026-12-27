@@ -1,7 +1,7 @@
 "use client";
 import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Loan, PayoffPlan, PayoffStrategy } from "@/types";
-import { planStart, runPayoffSimulation, runBaselineSimulation } from "@/lib/snowballEngine";
+import { inPlan, planStart, runPayoffSimulation, runBaselineSimulation } from "@/lib/snowballEngine";
 import { SAMPLE_LOANS } from "@/lib/sampleLoans";
 import { listProblem, parseLoans } from "@/lib/schemas";
 import { atToday } from "@/lib/schedule";
@@ -15,6 +15,7 @@ import { LoanDetail } from "@/components/LoanDetail";
 import { Charts } from "@/components/Charts";
 import { ActionPlan } from "@/components/ActionPlan";
 import { PlanNotes } from "@/components/PlanNotes";
+import { NO_EXTRAS, PlanExtras, assumedText, optionsOf, type ExtrasForm } from "@/components/PlanExtras";
 import { ScenarioComparison } from "@/components/ScenarioComparison";
 import { ImportWizard } from "@/components/ImportWizard";
 import { Button } from "@/components/ui/button";
@@ -65,6 +66,7 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
   const [activeTab, setActiveTab] = useState<TabId>("dashboard");
   const [strategy, setStrategy] = useState<LocalStrategy>("snowball");
   const [extraInput, setExtraInput] = useState("0");
+  const [extras, setExtras] = useState<ExtrasForm>(NO_EXTRAS);
   const [showForm, setShowForm] = useState(false);
   const [showImport, setShowImport] = useState(false);
   const [editingLoan, setEditingLoan] = useState<Loan | null>(null);
@@ -78,10 +80,11 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
       const kept = JSON.parse(localStorage.getItem(memoryKey) ?? "{}");
       if (STRATEGY_OPTIONS.some((o) => o.value === kept.strategy)) setStrategy(kept.strategy);
       if (Number(kept.extra) > 0) setExtraInput(String(kept.extra));
+      if (kept.extras) setExtras(Object.fromEntries(Object.keys(NO_EXTRAS).map((k) => [k, typeof kept.extras[k] === "string" ? kept.extras[k] : ""])) as unknown as ExtrasForm);
     } catch { /* starts over */ }
   }, [memoryKey]);
-  const remember = (next: { strategy?: LocalStrategy; extra?: string }) => {
-    try { localStorage.setItem(memoryKey, JSON.stringify({ strategy, extra: extraInput, ...next })); } catch { /* not kept */ }
+  const remember = (next: { strategy?: LocalStrategy; extra?: string; extras?: ExtrasForm }) => {
+    try { localStorage.setItem(memoryKey, JSON.stringify({ strategy, extra: extraInput, extras, ...next })); } catch { /* not kept */ }
   };
 
   /* A window can stay open for days, and a payment day passes. */
@@ -154,22 +157,25 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
   const endDemo = () => { setLoans([]); setDemo(false); };
 
   const extraPayment = useDeferredValue(Math.max(0, parseFloat(extraInput) || 0));
+  const options = optionsOf(useDeferredValue(extras));
+  const optionsKey = JSON.stringify(options);
   const plans = useMemo<Plans | null>(() => {
-    if (!loans.some((l) => l.status === "active" && l.currentBalance > 0)) return null;
+    if (!loans.some(inPlan)) return null;
     return {
-      baseline: runBaselineSimulation(loans),
-      snowball: runPayoffSimulation(loans, extraPayment, "snowball"),
-      avalanche: runPayoffSimulation(loans, extraPayment, "avalanche"),
+      baseline: runBaselineSimulation(loans, undefined, options),
+      snowball: runPayoffSimulation(loans, extraPayment, "snowball", [], options),
+      avalanche: runPayoffSimulation(loans, extraPayment, "avalanche", [], options),
       manual: null,
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loans, extraPayment, day]);
+  }, [loans, extraPayment, optionsKey, day]);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const start = useMemo(() => planStart(loans), [loans, day]);
 
   const plan = plans?.[strategy] ?? null;
   const baselinePlan = plans?.baseline ?? null;
-  const outside = loans.filter((l) => l.status === "grace" || l.status === "frozen");
+  const outside = loans.filter((l) => (l.status === "grace" || l.status === "frozen") && !inPlan(l) && l.currentBalance > 0);
+  const assumed = assumedText(options);
   const behind = demo ? [] : loans.flatMap((l) => { const next = movedOn(l); return next ? [{ loan: l, now: next.currentBalance }] : []; });
   const moveOn = () => change(loans.map((l) => movedOn(l) ?? l));
 
@@ -353,6 +359,7 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
               </p>
             )}
             <p className="w-full text-xs text-slate-500">{STRATEGY_OPTIONS.find((o) => o.value === strategy)?.help}</p>
+            <PlanExtras form={extras} options={options} loans={loans} plan={plan} extraMonthly={extraPayment} withoutPlan={strategy === "baseline"} onChange={(f) => { setExtras(f); remember({ extras: f }); }} />
           </div>
         )}
 
@@ -363,18 +370,19 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
           </div>
         )}
         {plans && outside.length > 0 && (
-          <p className="text-sm text-slate-600">לא נכללות בתוכנית: {outside.map((l) => `${l.name} (${l.status === "grace" ? "גרייס" : "קפוא"})`).join(", ")}. החוב עליהן, {formatCurrency(outside.reduce((s, l) => s + l.currentBalance, 0))}, נספר ביתרה הכוללת.</p>
+          <p className="text-sm text-slate-600">לא נכללות בתוכנית: {outside.map((l) => `${l.name} (${l.status === "grace" ? "גרייס" : "קפוא"})`).join(", ")}. החוב עליהן, {formatCurrency(outside.reduce((s, l) => s + l.currentBalance, 0))}, נספר ביתרה הכוללת.{outside.some((l) => l.status === "grace" && !l.useSchedule) && " כדי שהלוואה בגרייס תיכנס, ממלאים בעריכה שלה מתי מתחיל התשלום המלא."}{outside.some((l) => l.status === "grace" && l.useSchedule) && " בהלוואה עם טבלה מהבנק הגרייס כבר כתוב בטבלה, ומספיק לשנות את הסטטוס לפעיל."}</p>
         )}
 
         {/* ── Tab content ── */}
         {activeTab === "dashboard" && (
-          <Dashboard loans={loans} start={start} optimized={strategy === "baseline" ? null : plan} baseline={baselinePlan} strategyName={strategyLabel} />
+          <Dashboard loans={loans} start={start} assume={options} assumed={assumed} optimized={strategy === "baseline" ? null : plan} baseline={baselinePlan} strategyName={strategyLabel} />
         )}
 
         {activeTab === "loans" && (
           <LoanTable
             loans={loans}
             start={start}
+            assume={options}
             onEdit={(loan) => { setEditingLoan(loan); setShowForm(true); }}
             onDelete={(id) => change(loans.filter((l) => l.id !== id))}
             onAdd={openNew}
@@ -387,7 +395,7 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
         )}
 
         {activeTab === "actions" && (
-          <ActionPlan plan={plan} strategyName={strategyLabel} baseline={baselinePlan} />
+          <ActionPlan plan={plan} strategyName={strategyLabel} baseline={baselinePlan} assumed={assumed} feesKnown={loans.filter(inPlan).some((l) => l.prepayFee !== undefined || l.prepayPercent !== undefined)} />
         )}
 
         {activeTab === "scenarios" && (
@@ -398,7 +406,7 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
             currentStrategy={strategy}
           />
         )}
-        {plan && activeTab !== "loans" && <PlanNotes first={plan.monthlyActions[0]?.date ?? today()} />}
+        {plan && activeTab !== "loans" && <PlanNotes first={plan.monthlyActions[0]?.date ?? today()} loans={loans.filter(inPlan)} assumed={assumed} />}
       </main>
 
       {/* ── Modals ── */}
@@ -419,6 +427,8 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
       <LoanDetail
         open={detailLoan !== null}
         start={start}
+        assume={options}
+        assumed={assumed}
         loan={detailLoan}
         onSave={upsertLoan}
         onClose={() => setDetailLoan(null)}

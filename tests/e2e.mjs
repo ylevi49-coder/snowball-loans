@@ -86,6 +86,11 @@ assert.equal((await put(user, [loan("a", { currentBalance: 6, balanceDate: "2026
 assert.match((await user("/")).text, /currentBalance\\?":6/);
 assert.equal(seen(await user("/")), first.json.version);
 assert.equal((await put(user, [loan("a"), loan("b", { currentBalance: 5 })], first.json.version)).status, 200);
+const terms = { status: "grace", graceEnd: "2030-01-10", gracePays: "nothing", prepayFee: 60, prepayPercent: 0.1, prepayMinPercent: 10, rateType: "prime" };
+const kept = await put(user, [loan("a", terms), loan("b", { currentBalance: 5 })], seen(await user("/")));
+assert.equal(kept.status, 200);
+for (const [k, v] of Object.entries(terms)) assert.ok((await user("/")).text.replaceAll("\\", "").includes(`"${k}":${JSON.stringify(v)}`), k);
+assert.equal((await put(user, [loan("a", { prepayPercent: 101 })], kept.json.version)).status, 400);
 step("a second window can't overwrite what was saved after it opened");
 
 assert.equal((await user("/api/admin/users")).status, 403);

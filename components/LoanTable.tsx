@@ -1,6 +1,6 @@
 "use client";
 import { useMemo, useState } from "react";
-import { Loan } from "@/types";
+import { Assumptions, Loan } from "@/types";
 import { Card } from "./ui/card";
 import { Button } from "./ui/button";
 import { Badge } from "./ui/badge";
@@ -12,6 +12,7 @@ import { Pencil, Trash2, ChevronUp, ChevronDown, Plus, Eye } from "lucide-react"
 interface LoanTableProps {
   loans: Loan[];
   start: string;
+  assume: Assumptions;
   onEdit: (loan: Loan) => void;
   onDelete: (id: string) => void;
   onAdd: () => void;
@@ -27,11 +28,12 @@ const STATUS_VARIANTS: Record<string, "success" | "warning" | "info" | "default"
   paid: "default",
 };
 
-export function LoanTable({ loans, start, onEdit, onDelete, onAdd, onDetail }: LoanTableProps) {
+export function LoanTable({ loans, start, assume, onEdit, onDelete, onAdd, onDetail }: LoanTableProps) {
   const [sortKey, setSortKey] = useState<SortKey>("currentBalance");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
 
-  const left = useMemo(() => new Map(loans.map((l) => [l.id, calcRemainingMonths(l, start)])), [loans, start]);
+  const left = useMemo(() => new Map(loans.map((l) => [l.id, calcRemainingMonths(l, start, assume)])), // eslint-disable-next-line react-hooks/exhaustive-deps
+    [loans, start, assume.primeChange, assume.indexYearly]);
 
   const toggleSort = (key: SortKey) => {
     if (sortKey === key) setSortDir((d) => (d === "asc" ? "desc" : "asc"));

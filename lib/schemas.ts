@@ -36,6 +36,11 @@ const loan = z.object({
   useSchedule: z.boolean().optional(),
   balanceDate: z.string().max(30).optional(),
   ownBalance: money.optional(),
+  graceEnd: z.string().max(30).optional(),
+  gracePays: z.enum(["interest", "nothing"]).optional(),
+  prepayFee: money.optional(),
+  prepayPercent: rate.optional(),
+  prepayMinPercent: rate.optional(),
 });
 
 export const MAX_LOANS = 200;
@@ -50,6 +55,10 @@ const FIELDS: Record<string, string> = {
   originalAmount: "הסכום המקורי צריך להיות מספר חיובי, עד 10 מיליארד",
   currentBalance: "היתרה צריכה להיות מספר חיובי, עד 10 מיליארד",
   annualInterestRate: "הריבית צריכה להיות בין 0 ל-100 אחוז",
+  prepayFee: "העמלה הקבועה צריכה להיות מספר חיובי",
+  prepayPercent: "העמלה באחוזים צריכה להיות בין 0 ל-100",
+  prepayMinPercent: "המינימום לפירעון צריך להיות בין 0 ל-100 אחוז",
+  graceEnd: "התאריך של סיום הגרייס לא תקין",
   monthlyPayment: "התשלום החודשי צריך להיות מספר חיובי, עד 10 מיליארד",
 };
 

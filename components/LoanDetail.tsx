@@ -1,14 +1,15 @@
 "use client";
 import { useEffect, useMemo, useState } from "react";
-import type { Loan, LoanStatus } from "@/types";
+import type { Assumptions, Loan, LoanStatus } from "@/types";
 import { withNumbers } from "@/lib/editLoan";
 import { loanProblem } from "@/lib/schemas";
 import { scheduleOf } from "@/lib/schedule";
-import { runBaselineSimulation } from "@/lib/snowballEngine";
+import { asOpen, runBaselineSimulation } from "@/lib/snowballEngine";
 import { count, formatCurrency, formatDate, monthOf, months, today, wholeMonths } from "@/lib/utils";
 import { Modal } from "./ui/modal";
 import { Button } from "./ui/button";
 import { Field, numberInput, statusOptions } from "./ui/field";
+import { GraceFields, MoreTerms, termsForm, termsOfForm, type TermsForm } from "./LoanTerms";
 import { ScheduleTable } from "./ScheduleTable";
 import { AlertTriangle, Calendar, RefreshCw, Sigma, TrendingDown, Wallet } from "lucide-react";
 
@@ -16,6 +17,8 @@ interface LoanDetailProps {
   open: boolean;
   /** The first month of the plan. */
   start: string;
+  assume: Assumptions;
+  assumed: string;
   loan: Loan | null;
   onSave: (loan: Loan) => void;
   onClose: () => void;
@@ -25,7 +28,7 @@ interface LoanDetailProps {
 const typed = (s: string) => (s.trim() === "" ? NaN : Number(s));
 const money = (n: number) => Math.round(n).toLocaleString("he-IL");
 
-export function LoanDetail({ open, start, loan, onSave, onClose }: LoanDetailProps) {
+export function LoanDetail({ open, start, assume, assumed, loan, onSave, onClose }: LoanDetailProps) {
   const [name, setName] = useState("");
   const [originalAmount, setOriginalAmount] = useState("");
   const [dataDate, setDataDate] = useState(today()); // the date of the bank statement
@@ -34,6 +37,7 @@ export function LoanDetail({ open, start, loan, onSave, onClose }: LoanDetailPro
   const [payment, setPayment] = useState("");
   const [status, setStatus] = useState<LoanStatus>("active");
   const [notes, setNotes] = useState("");
+  const [terms, setTerms] = useState<TermsForm>(termsForm());
   const [problem, setProblem] = useState("");
 
   useEffect(() => {
@@ -46,6 +50,7 @@ export function LoanDetail({ open, start, loan, onSave, onClose }: LoanDetailPro
     setPayment(String(loan.monthlyPayment));
     setStatus(loan.status);
     setNotes(loan.notes ?? "");
+    setTerms(termsForm(loan));
     setProblem("");
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loan?.id, open]); // only when another loan opens, not on every render of the screen behind
@@ -54,14 +59,16 @@ export function LoanDetail({ open, start, loan, onSave, onClose }: LoanDetailPro
 
   /** The loan as it would be saved, with its balance moved on to today. */
   const edited = useMemo<Loan | null>(() => loan && {
-    ...withNumbers(loan, { currentBalance: typed(balance), annualInterestRate: typed(rate), monthlyPayment: typed(payment) }, day),
+    // What was paid since an older day depends on the grace period, so it is filled in first. A bank table knows its own.
+    ...withNumbers(scheduleOf(loan) ? { ...loan, ...termsOfForm(terms, status) } : { ...loan, status, ...termsOfForm(terms, status) }, { currentBalance: typed(balance), annualInterestRate: typed(rate), monthlyPayment: typed(payment) }, day),
     name: name.trim() || "הלוואה",
     originalAmount: Number(originalAmount) || typed(balance),
     notes,
-  }, [loan, balance, rate, payment, day, name, originalAmount, notes]);
+  }, [loan, balance, rate, payment, day, name, originalAmount, notes, terms, status]);
 
   const valid = edited !== null && loanProblem(edited) === null;
-  const plan = useMemo(() => (valid ? runBaselineSimulation([{ ...edited!, status: "active" }], start) : null), [valid, edited, start]);
+  const plan = useMemo(() => (valid ? runBaselineSimulation([asOpen(edited!)], start, assume) : null), // eslint-disable-next-line react-hooks/exhaustive-deps
+    [valid, edited, start, assume.primeChange, assume.indexYearly]);
 
   if (!loan || !edited) return null;
 
@@ -106,10 +113,14 @@ export function LoanDetail({ open, start, loan, onSave, onClose }: LoanDetailPro
           <Field label="הערות">{(p) => <input {...p} type="text" maxLength={2000} value={notes} onChange={(e) => setNotes(e.target.value)} />}</Field>
         </div>
 
+        <GraceFields form={terms} status={status} hasTable={scheduleOf(loan) !== null} onChange={setTerms} />
+        <MoreTerms form={terms} status={status} hasTable={scheduleOf(loan) !== null} onChange={setTerms} />
+        {assumed && <p className="text-sm text-slate-600">החישוב כאן כולל את ההנחה שבתוכנית: {assumed}. היא משפיעה רק על הלוואות פריים וצמודות.</p>}
+
         {valid && day < today() && (
           <p className="flex items-start gap-2 p-3 bg-blue-50 border border-blue-200 rounded-xl text-sm text-blue-900">
             <RefreshCw size={15} className="shrink-0 mt-0.5" />
-            <span>מאז {day.split("-").reverse().join("/")} {followsBank ? "ירדו התשלומים שבטבלה" : elapsed === 0 ? "לא עבר תשלום" : elapsed === 1 ? "עבר תשלום אחד" : `עברו ${elapsed} תשלומים`}, והיתרה המחושבת להיום היא <strong>{formatCurrency(edited.currentBalance)}</strong>.</span>
+            <span>מאז {day.split("-").reverse().join("/")} {!followsBank && (status === "frozen" || (status === "grace" && !terms.graceEnd)) ? "לא הורדנו תשלומים, כי ההלוואה לא פעילה" : followsBank ? "ירדו התשלומים שבטבלה" : elapsed === 0 ? "לא עבר תשלום" : elapsed === 1 ? "עבר תשלום אחד" : `עברו ${elapsed} תשלומים`}, והיתרה המחושבת להיום היא <strong>{formatCurrency(edited.currentBalance)}</strong>.</span>
           </p>
         )}
 
