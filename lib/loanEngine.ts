@@ -1,39 +1,36 @@
-import { Loan } from "@/types";
+import type { Loan } from "@/types";
 
 export function calcMonthlyInterest(balance: number, annualRate: number): number {
   return (balance * annualRate) / 100 / 12;
 }
 
-export function calcMonthlyPayment(
-  principal: number,
-  annualRate: number,
-  months: number
-): number {
-  if (annualRate === 0) return principal / months;
-  const r = annualRate / 100 / 12;
-  return (principal * r * Math.pow(1 + r, months)) / (Math.pow(1 + r, months) - 1);
+export const MAX_MONTHS = 600;
+export const NEVER = 999;
+
+/** Pays one loan alone to the end. finished is false when the payment does not cover the interest. */
+function payAlone(loan: Loan): { months: number; interest: number; finished: boolean } {
+  let balance = loan.currentBalance;
+  let interest = 0;
+  let months = 0;
+  while (balance > 0.005 && months < MAX_MONTHS) {
+    const i = calcMonthlyInterest(balance, loan.annualInterestRate);
+    if (loan.monthlyPayment <= i) return { months: 0, interest: 0, finished: false };
+    interest += i;
+    balance = balance + i - Math.min(loan.monthlyPayment, balance + i);
+    months++;
+  }
+  return { months, interest, finished: balance <= 0.005 };
 }
 
 export function calcRemainingMonths(loan: Loan): number {
-  if (loan.currentBalance <= 0) return 0;
-  if (loan.monthlyPayment <= 0) return 999;
-
-  const r = loan.annualInterestRate / 100 / 12;
-  if (r === 0) return Math.ceil(loan.currentBalance / loan.monthlyPayment);
-
-  const monthlyInterest = calcMonthlyInterest(loan.currentBalance, loan.annualInterestRate);
-  if (loan.monthlyPayment <= monthlyInterest) return 999;
-
-  return Math.ceil(
-    Math.log(loan.monthlyPayment / (loan.monthlyPayment - loan.currentBalance * r)) /
-      Math.log(1 + r)
-  );
+  const r = payAlone(loan);
+  return r.finished ? r.months : NEVER;
 }
 
-export function calcTotalInterest(loan: Loan): number {
-  const months = calcRemainingMonths(loan);
-  if (months >= 999) return 0;
-  return loan.monthlyPayment * months - loan.currentBalance;
+/** Interest still to be paid, or null when the loan never ends at this payment. */
+export function calcTotalInterest(loan: Loan): number | null {
+  const r = payAlone(loan);
+  return r.finished ? r.interest : null;
 }
 
 export function totalDebt(loans: Loan[]): number {

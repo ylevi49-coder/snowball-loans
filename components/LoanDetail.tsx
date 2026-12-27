@@ -1,11 +1,10 @@
 "use client";
 import { useState, useMemo, useEffect } from "react";
-import { Loan, LoanStatus } from "@/types";
+import type { Loan, LoanStatus } from "@/types";
 import { Modal } from "./ui/modal";
 import { Button } from "./ui/button";
 import { calcMonthlyInterest } from "@/lib/loanEngine";
 import { formatCurrency, addMonths, today, formatDate } from "@/lib/utils";
-import { v4 as uuidv4 } from "uuid";
 import { Calendar, TrendingDown, Wallet, Sigma, AlertTriangle, RefreshCw } from "lucide-react";
 
 /* ── helpers ─────────────────────────────────────────────────── */
@@ -20,9 +19,9 @@ interface AmortRow {
 }
 
 function monthsBetween(from: string, to: string): number {
-  const a = new Date(from);
-  const b = new Date(to);
-  return Math.max(0, (b.getFullYear() - a.getFullYear()) * 12 + (b.getMonth() - a.getMonth()));
+  const [ay, am] = from.split("-").map(Number);
+  const [by, bm] = to.split("-").map(Number);
+  return ay && by ? Math.max(0, (by - ay) * 12 + (bm - am)) : 0;
 }
 
 function advanceBalance(startBalance: number, rate: number, payment: number, months: number): number {
@@ -119,14 +118,13 @@ export function LoanDetail({ open, loan, onSave, onClose }: LoanDetailProps) {
     if (!loan) return;
     onSave({
       ...loan,
-      id: loan.id || uuidv4(),
+      id: loan.id || crypto.randomUUID(),
       name: name.trim() || "הלוואה",
       originalAmount: parseFloat(originalAmount) || enteredBalance,
       currentBalance: Math.round(currentBalance * 100) / 100,
       annualInterestRate: rate,
       monthlyPayment: payment,
       status,
-      startDate: dataDate,
       notes,
     });
     onClose();

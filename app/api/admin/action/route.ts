@@ -1,132 +1,82 @@
-import { createClient } from "@supabase/supabase-js";
-import { createServerClient } from "@supabase/ssr";
-import { cookies } from "next/headers";
+import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
+import { z } from "zod";
+import { fail, guarded, readJson } from "@/lib/api";
+import { db } from "@/lib/db";
+import { createPasswordLink } from "@/lib/passwordLink";
+import { parseLoans } from "@/lib/schemas";
+import { saveLoans } from "@/lib/loansRepo";
 
-const ADMIN_EMAILS = ["ylevi49@gmail.com"];
+const userId = z.string().min(1).max(100);
+const email = z.email().max(200).transform((e) => e.toLowerCase());
+const bodySchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("create_user"), email }),
+  z.object({ action: z.literal("password_link"), userId }),
+  z.object({ action: z.literal("ban_user"), userId }),
+  z.object({ action: z.literal("unban_user"), userId }),
+  z.object({ action: z.literal("clear_loans"), userId }),
+  z.object({ action: z.literal("delete_user"), userId }),
+  z.object({ action: z.literal("update_email"), userId, email }),
+  z.object({ action: z.literal("update_loans"), userId, loans: z.unknown() }),
+]);
 
-async function verifyAdmin() {
-  const cookieStore = await cookies();
-  const supabase = createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    {
-      cookies: {
-        getAll()             { return cookieStore.getAll(); },
-        setAll(cookiesToSet) {
-          cookiesToSet.forEach(({ name, value, options }) =>
-            cookieStore.set(name, value, options)
-          );
-        },
-      },
+const isDuplicate = (err: unknown) => (err as { code?: string }).code === "23505";
+
+export const POST = guarded(
+  async (req, admin) => {
+    const parsed = bodySchema.safeParse(await readJson(req, 5_000_000));
+    if (!parsed.success) return fail("הבקשה לא תקינה", 400);
+    const body = parsed.data;
+    const ok = (message: string, extra: object = {}) => NextResponse.json({ ok: true, message, ...extra });
+
+    if (body.action === "create_user") {
+      const id = randomUUID();
+      try {
+        await db().query(`insert into users (id, name, email, "emailVerified") values ($1, $2, $2, true)`, [id, body.email]);
+      } catch (err) {
+        if (isDuplicate(err)) return fail("כבר יש משתמש עם האימייל הזה", 409);
+        throw err;
+      }
+      return ok("המשתמש נוצר", { link: await createPasswordLink(id) });
     }
-  );
-  const { data: { user } } = await supabase.auth.getUser();
-  return user && ADMIN_EMAILS.includes(user.email ?? "") ? user : null;
-}
 
-export async function POST(request: Request) {
-  const admin = await verifyAdmin();
-  if (!admin) return NextResponse.json({ error: "אין הרשאות" }, { status: 403 });
+    const found = await db().query("select 1 from users where id = $1", [body.userId]);
+    if (found.rowCount === 0) return fail("המשתמש לא נמצא", 404);
+    if (body.userId === admin.id && (body.action === "ban_user" || body.action === "delete_user")) {
+      return fail("אי אפשר לחסום או למחוק את החשבון שלך", 400);
+    }
 
-  const { action, userId, email, loans } = await request.json();
-
-  if (!action) return NextResponse.json({ error: "חסר שדה action" }, { status: 400 });
-
-  // Admin client (service role) for destructive / privileged operations
-  const adminClient = createClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.SUPABASE_SERVICE_ROLE_KEY!,
-    { auth: { autoRefreshToken: false, persistSession: false } }
-  );
-
-  // Anon client for sending auth emails (OTP)
-  const anonClient = createClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    { auth: { autoRefreshToken: false, persistSession: false } }
-  );
-
-  try {
-    switch (action) {
-
-      /* ── שלח קישור כניסה ── */
-      case "send_magic_link": {
-        if (!email) return NextResponse.json({ error: "חסר אימייל" }, { status: 400 });
-        const { error } = await anonClient.auth.signInWithOtp({
-          email,
-          options: { shouldCreateUser: false },
-        });
-        if (error) return NextResponse.json({ error: error.message }, { status: 400 });
-        return NextResponse.json({ ok: true, message: `קישור כניסה נשלח ל-${email}` });
-      }
-
-      /* ── חסום משתמש ── */
-      case "ban_user": {
-        if (!userId) return NextResponse.json({ error: "חסר userId" }, { status: 400 });
-        const { error } = await adminClient.auth.admin.updateUserById(userId, {
-          ban_duration: "876000h", // ~100 years
-        });
-        if (error) return NextResponse.json({ error: error.message }, { status: 400 });
-        return NextResponse.json({ ok: true, message: "המשתמש נחסם" });
-      }
-
-      /* ── שחרר חסימה ── */
-      case "unban_user": {
-        if (!userId) return NextResponse.json({ error: "חסר userId" }, { status: 400 });
-        const { error } = await adminClient.auth.admin.updateUserById(userId, {
-          ban_duration: "none",
-        });
-        if (error) return NextResponse.json({ error: error.message }, { status: 400 });
-        return NextResponse.json({ ok: true, message: "החסימה הוסרה" });
-      }
-
-      /* ── נקה הלוואות ── */
-      case "clear_loans": {
-        if (!userId) return NextResponse.json({ error: "חסר userId" }, { status: 400 });
-        const { error } = await adminClient
-          .from("loans")
-          .delete()
-          .eq("user_id", userId);
-        if (error) return NextResponse.json({ error: error.message }, { status: 400 });
-        return NextResponse.json({ ok: true, message: "נתוני ההלוואות נמחקו" });
-      }
-
-      /* ── מחק משתמש לחלוטין ── */
-      case "delete_user": {
-        if (!userId) return NextResponse.json({ error: "חסר userId" }, { status: 400 });
-        // Delete loan data first
-        await adminClient.from("loans").delete().eq("user_id", userId);
-        // Delete the auth user
-        const { error } = await adminClient.auth.admin.deleteUser(userId);
-        if (error) return NextResponse.json({ error: error.message }, { status: 400 });
-        return NextResponse.json({ ok: true, message: "המשתמש נמחק לחלוטין" });
-      }
-
-      /* ── שנה אימייל ── */
-      case "update_email": {
-        if (!userId || !email) return NextResponse.json({ error: "חסרים שדות" }, { status: 400 });
-        const { error } = await adminClient.auth.admin.updateUserById(userId, { email });
-        if (error) return NextResponse.json({ error: error.message }, { status: 400 });
-        return NextResponse.json({ ok: true, message: "האימייל עודכן" });
-      }
-
-      /* ── עדכן הלוואות ── */
+    switch (body.action) {
+      case "password_link":
+        return ok("הקישור מוכן", { link: await createPasswordLink(body.userId) });
+      case "ban_user":
+        await db().query("update users set banned = true where id = $1", [body.userId]);
+        await db().query(`delete from sessions where "userId" = $1`, [body.userId]);
+        return ok("המשתמש נחסם");
+      case "unban_user":
+        await db().query("update users set banned = false where id = $1", [body.userId]);
+        return ok("החסימה הוסרה");
+      case "clear_loans":
+        await db().query("delete from loans where user_id = $1", [body.userId]);
+        return ok("נתוני ההלוואות נמחקו");
+      case "delete_user":
+        await db().query("delete from users where id = $1", [body.userId]);
+        return ok("המשתמש נמחק לחלוטין");
+      case "update_email":
+        try {
+          await db().query(`update users set email = $2, name = $2, "updatedAt" = now() where id = $1`, [body.userId, body.email]);
+        } catch (err) {
+          if (isDuplicate(err)) return fail("כבר יש משתמש עם האימייל הזה", 409);
+          throw err;
+        }
+        return ok("האימייל עודכן");
       case "update_loans": {
-        if (!userId || !Array.isArray(loans)) return NextResponse.json({ error: "חסרים שדות" }, { status: 400 });
-        const { error } = await adminClient.from("loans").upsert({
-          user_id: userId,
-          data: loans,
-          updated_at: new Date().toISOString(),
-        });
-        if (error) return NextResponse.json({ error: error.message }, { status: 400 });
-        return NextResponse.json({ ok: true, message: "ההלוואות עודכנו" });
+        const loans = parseLoans(body.loans);
+        if (!loans) return fail("נתוני ההלוואות לא תקינים ולא נשמרו", 400);
+        await saveLoans(body.userId, loans);
+        return ok("ההלוואות עודכנו");
       }
-
-      default:
-        return NextResponse.json({ error: "פעולה לא מוכרת" }, { status: 400 });
     }
-  } catch (e) {
-    return NextResponse.json({ error: String(e) }, { status: 500 });
-  }
-}
+  },
+  { admin: true }
+);

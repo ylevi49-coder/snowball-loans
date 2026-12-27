@@ -1,77 +1,26 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
+import { z } from "zod";
+import { fail, guarded, readJson } from "@/lib/api";
+import { aiClient, aiModel, answerJson, takeAiCall } from "@/lib/ai";
 
-function makeClient() {
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  const authToken = process.env.ANTHROPIC_AUTH_TOKEN;
-  if (apiKey) return new Anthropic({ apiKey });
-  if (authToken) return new Anthropic({ authToken });
-  return null;
-}
+const bodySchema = z.object({
+  data: z.base64().min(1),
+  mediaType: z.enum(["application/pdf", "image/jpeg", "image/png", "image/gif", "image/webp"]),
+});
 
-function sleep(ms: number) {
-  return new Promise((r) => setTimeout(r, ms));
-}
+const num = (max: number) => z.coerce.number().finite().min(0).max(max).catch(0);
+const loanSchema = z.object({
+  name: z.string().max(200).catch(""),
+  originalAmount: num(1e10),
+  currentBalance: num(1e10),
+  annualInterestRate: num(100),
+  monthlyPayment: num(1e10),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().catch(undefined),
+  notes: z.string().max(2000).catch(""),
+});
 
-async function callWithRetry<T>(fn: () => Promise<T>, maxRetries = 3): Promise<T> {
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      const e = err as { status?: number };
-      if (e.status === 529 && attempt < maxRetries - 1) {
-        await sleep((attempt + 1) * 2000);
-        continue;
-      }
-      throw err;
-    }
-  }
-  throw new Error("מקסימום ניסיונות חוזרים");
-}
-
-export async function POST(req: NextRequest) {
-  const client = makeClient();
-  if (!client) {
-    return NextResponse.json({ error: "NO_API_KEY" }, { status: 200 });
-  }
-
-  try {
-    const { data, mediaType } = (await req.json()) as {
-      data: string;
-      mediaType: string;
-    };
-
-    type AllowedImageType = "image/jpeg" | "image/png" | "image/gif" | "image/webp";
-    const ALLOWED_IMAGE_TYPES: AllowedImageType[] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
-
-    let contentBlock: Anthropic.MessageParam["content"][number];
-    if (mediaType === "application/pdf") {
-      contentBlock = {
-        type: "document",
-        source: { type: "base64", media_type: "application/pdf", data },
-      } as Anthropic.DocumentBlockParam;
-    } else {
-      const imgType = ALLOWED_IMAGE_TYPES.includes(mediaType as AllowedImageType)
-        ? (mediaType as AllowedImageType)
-        : "image/png";
-      contentBlock = {
-        type: "image",
-        source: { type: "base64", media_type: imgType, data },
-      } as Anthropic.ImageBlockParam;
-    }
-
-    const message = await callWithRetry(() =>
-      client.messages.create({
-        model: "claude-sonnet-4-6",
-        max_tokens: 2048,
-        messages: [
-          {
-            role: "user",
-            content: [
-              contentBlock,
-              {
-                type: "text",
-                text: `נתח את המסמך הזה ומצא את פרטי ההלוואות. קרא בעיון את כל הנתונים.
+const PROMPT = `נתח את המסמך הזה ומצא את פרטי ההלוואות. קרא בעיון את כל הנתונים.
 
 חוקים קריטיים לחילוץ הנתונים:
 
@@ -110,32 +59,43 @@ export async function POST(req: NextRequest) {
   ],
   "confidence": 0.9,
   "summary": "תיאור קצר של מה שנמצא"
-}`,
-              },
-            ],
-          },
-        ],
+}`;
+
+export const POST = guarded(async (req, user) => {
+  // 10 MB of file is about 14 MB as text.
+  const body = bodySchema.safeParse(await readJson(req, 14_500_000));
+  if (!body.success) return fail("הקובץ גדול מדי או לא נתמך. אפשר PDF או תמונה עד 10 מגה", 400);
+  const { data, mediaType } = body.data;
+
+  const client = aiClient();
+  if (!client) return NextResponse.json({ error: "NO_API_KEY" });
+  if (!takeAiCall(user.id)) return fail("הגעת למספר הניתוחים היומי. אפשר להמשיך מחר, או להוסיף ידנית", 429);
+
+  const file: Anthropic.ContentBlockParam =
+    mediaType === "application/pdf"
+      ? { type: "document", source: { type: "base64", media_type: mediaType, data } }
+      : { type: "image", source: { type: "base64", media_type: mediaType, data } };
+
+  try {
+    const result = answerJson(
+      await client.messages.create({
+        model: aiModel(),
+        max_tokens: 8192,
+        messages: [{ role: "user", content: [file, { type: "text", text: PROMPT }] }],
       })
     );
-
-    const text = message.content[0].type === "text" ? message.content[0].text : "{}";
-    const cleaned = text.replace(/```json?\n?/g, "").replace(/```/g, "").trim();
-    const result = JSON.parse(cleaned);
-
+    const loans = (Array.isArray(result.loans) ? result.loans : [])
+      .map((l) => loanSchema.safeParse(l))
+      .flatMap((r) => (r.success ? [r.data] : []));
     return NextResponse.json({
-      loans: result.loans ?? [],
-      confidence: result.confidence ?? 0.8,
-      summary: result.summary ?? "נתוני הלוואה חולצו",
+      loans,
+      confidence: Math.min(1, Math.max(0, Number(result.confidence) || 0.5)),
+      summary: String(result.summary ?? ""),
     });
   } catch (err) {
-    const e = err as { status?: number; error?: { type?: string } };
-    if (e.status === 401 || e.error?.type === "authentication_error") {
-      return NextResponse.json({ error: "NO_API_KEY" }, { status: 200 });
-    }
-    if (e.status === 529) {
-      return NextResponse.json({ error: "OVERLOADED" }, { status: 200 });
-    }
-    console.error("ai-pdf-extract error:", err);
-    return NextResponse.json({ error: "שגיאה בניתוח המסמך" }, { status: 500 });
+    if (err instanceof Anthropic.AuthenticationError) return NextResponse.json({ error: "NO_API_KEY" });
+    if (err instanceof Anthropic.APIError && (err.status === 529 || err.status === 429)) return NextResponse.json({ error: "OVERLOADED" });
+    console.error("ai-pdf-extract failed:", err instanceof Anthropic.APIError ? err.status : "bad answer");
+    return fail("לא הצלחתי לקרוא את המסמך. אפשר לנסות שוב או להוסיף ידנית", 502);
   }
-}
+});

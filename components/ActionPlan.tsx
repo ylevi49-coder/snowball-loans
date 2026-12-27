@@ -1,7 +1,8 @@
 "use client";
 import { useState } from "react";
 import { PayoffPlan } from "@/types";
-import { formatCurrency, formatDate } from "@/lib/utils";
+import { formatCurrency, formatDate, escapeHtml, csvCell } from "@/lib/utils";
+import { savings } from "@/lib/snowballEngine";
 import { Card } from "./ui/card";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -24,6 +25,9 @@ export function ActionPlan({ plan, strategyName, baseline }: ActionPlanProps) {
       </div>
     );
   }
+
+  const saved = savings(plan, baseline ?? null);
+  const ends = plan.unpaidLoans.length === 0;
 
   const toggle = (month: number) => {
     const next = new Set(expandedMonths);
@@ -58,7 +62,7 @@ export function ActionPlan({ plan, strategyName, baseline }: ActionPlanProps) {
         ]);
       }
     }
-    const csv = rows.map((r) => r.map((c) => `"${c}"`).join(",")).join("\n");
+    const csv = rows.map((r) => r.map((c, i) => csvCell(c, i > 2)).join(",")).join("\r\n");
     const blob = new Blob(["﻿" + csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -87,7 +91,7 @@ export function ActionPlan({ plan, strategyName, baseline }: ActionPlanProps) {
             ? `<td rowspan="${rowCount}" class="month-cell">${action.month}</td>
                <td rowspan="${rowCount}" class="month-cell">${action.date}</td>`
             : ""}
-          <td class="${item.isExtra ? "extra-name" : ""}">${item.loanName}${item.isExtra ? " ★" : ""}</td>
+          <td class="${item.isExtra ? "extra-name" : ""}">${escapeHtml(item.loanName)}${item.isExtra ? " ★" : ""}</td>
           <td class="num${item.isExtra ? " extra-num" : ""}">${Math.round(item.payment).toLocaleString()}</td>
           <td class="num">${Math.round(item.principal).toLocaleString()}</td>
           <td class="num">${Math.round(item.interest).toLocaleString()}</td>
@@ -125,7 +129,7 @@ export function ActionPlan({ plan, strategyName, baseline }: ActionPlanProps) {
   <div class="subtitle">
     <span>סה"כ ${plan.totalMonths} חודשים</span>
     <span>ריבית כוללת: ₪${Math.round(plan.totalInterest).toLocaleString()}</span>
-    <span>סיום: ${plan.payoffDate}</span>
+    <span>סיום: ${ends ? formatDate(plan.payoffDate) : "לא נגמר בתשלומים האלה"}</span>
   </div>
   <table>
     <thead>
@@ -154,7 +158,7 @@ export function ActionPlan({ plan, strategyName, baseline }: ActionPlanProps) {
         <div className="flex items-center gap-2">
           <div className="flex items-center gap-1 text-sm text-slate-500 ml-3">
             <Info size={14} />
-            <span>סה"כ {plan.totalMonths} חודשים</span>
+            <span>{ends ? `סה"כ ${plan.totalMonths} חודשים` : "לא נגמר בתשלומים האלה"}</span>
           </div>
           <Button variant="secondary" size="sm" onClick={exportCSV}>
             <Download size={14} />
@@ -172,10 +176,10 @@ export function ActionPlan({ plan, strategyName, baseline }: ActionPlanProps) {
         {/* שורת KPI */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
           {[
-            { icon: <Calendar size={15} className="text-blue-500" />, label: "חודשים לסיום", value: String(plan.totalMonths), sub: plan.payoffDate },
-            { icon: <TrendingDown size={15} className="text-amber-500" />, label: "ריבית כוללת", value: formatCurrency(plan.totalInterest), sub: "עלות המימון" },
+            { icon: <Calendar size={15} className="text-blue-500" />, label: "חודשים לסיום", value: ends ? String(plan.totalMonths) : "—", sub: ends ? formatDate(plan.payoffDate) : "לא נגמר בתשלומים האלה" },
+            { icon: <TrendingDown size={15} className="text-amber-500" />, label: "ריבית כוללת", value: ends ? formatCurrency(plan.totalInterest) : "—", sub: "עלות המימון" },
             { icon: <Wallet size={15} className="text-emerald-500" />, label: "תשלום חודשי", value: formatCurrency(plan.monthlyActions[0]?.totalPayment ?? 0), sub: "בחודש הראשון" },
-            { icon: <Info size={15} className="text-violet-500" />, label: "סה\"כ תשלומים", value: formatCurrency(plan.totalPaid), sub: "קרן + ריבית" },
+            { icon: <Info size={15} className="text-violet-500" />, label: "סה\"כ תשלומים", value: ends ? formatCurrency(plan.totalPaid) : "—", sub: "קרן + ריבית" },
           ].map(kpi => (
             <div key={kpi.label} className="bg-white rounded-xl p-3 border border-slate-100">
               <div className="flex items-center gap-1.5 mb-1 text-xs text-slate-500">
@@ -188,16 +192,16 @@ export function ActionPlan({ plan, strategyName, baseline }: ActionPlanProps) {
         </div>
 
         {/* חיסכון לעומת בסיס */}
-        {baseline && baseline.totalInterest > plan.totalInterest && (
+        {saved && saved.interest > 0 && (
           <div className="flex flex-wrap items-center gap-3 mb-4 p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-sm">
             <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
             <span className="font-semibold text-emerald-800">חיסכון לעומת ללא אסטרטגיה:</span>
             <span className="text-emerald-700">
-              <strong>{formatCurrency(baseline.totalInterest - plan.totalInterest)}</strong> ריבית
+              <strong>{formatCurrency(saved.interest)}</strong> ריבית
             </span>
             <span className="text-emerald-600 text-xs">•</span>
             <span className="text-emerald-700">
-              <strong>{baseline.totalMonths - plan.totalMonths}</strong> חודשים מוקדם יותר
+              <strong>{saved.months}</strong> חודשים מוקדם יותר
             </span>
           </div>
         )}

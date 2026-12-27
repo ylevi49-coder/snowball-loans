@@ -1,0 +1,46 @@
+# For Coolify, build pack "Docker Compose". Coolify makes the SERVICE_PASSWORD_ values by itself on the
+# first deploy and keeps them, so nobody has to type or see a password.
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      APP_URL: ${APP_URL:?}
+      AUTH_SECRET: ${SERVICE_PASSWORD_64_AUTH}
+      DATABASE_URL: postgres://snowball_app:${SERVICE_PASSWORD_64_APPDB}@db:5432/snowball
+      DATABASE_OWNER_URL: postgres://postgres:${SERVICE_PASSWORD_64_POSTGRES}@db:5432/snowball
+      APP_DB_PASSWORD: ${SERVICE_PASSWORD_64_APPDB}
+      # Optional: reading PDF files and pictures. Everything else works without it.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    expose:
+      - "3000"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 512m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${SERVICE_PASSWORD_64_POSTGRES}
+      POSTGRES_DB: snowball
+    volumes:
+      - snowball-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d snowball"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    mem_limit: 384m
+
+volumes:
+  snowball-db:

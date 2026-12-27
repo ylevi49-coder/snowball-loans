@@ -1,5 +1,8 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
+import { z } from "zod";
+import { fail, guarded, readJson } from "@/lib/api";
+import { aiClient, aiModel, answerJson, takeAiCall } from "@/lib/ai";
 
 const LOAN_FIELDS = [
   { key: "name", label: "שם ההלוואה / מסלול / מספר הלוואה" },
@@ -13,49 +16,25 @@ const LOAN_FIELDS = [
   { key: "notes", label: "הערות / מסלול ריבית" },
 ];
 
-function makeClient() {
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  const authToken = process.env.ANTHROPIC_AUTH_TOKEN;
-  if (apiKey) return new Anthropic({ apiKey });
-  if (authToken) return new Anthropic({ authToken });
-  return null;
-}
+const text = z.string().max(500);
+const bodySchema = z.object({
+  headers: z.array(text).min(1).max(60),
+  sampleRows: z.array(z.array(text).max(60)).max(5),
+});
 
-function sleep(ms: number) {
-  return new Promise((r) => setTimeout(r, ms));
-}
+/** Without an AI answer the person simply matches the columns by hand. */
+const manual = (explanation: string) => NextResponse.json({ mapping: {}, confidence: 0, explanation });
 
-async function callWithRetry<T>(fn: () => Promise<T>, maxRetries = 3): Promise<T> {
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      const e = err as { status?: number };
-      if (e.status === 529 && attempt < maxRetries - 1) {
-        await sleep((attempt + 1) * 1500);
-        continue;
-      }
-      throw err;
-    }
-  }
-  throw new Error("מקסימום ניסיונות חוזרים");
-}
+export const POST = guarded(async (req, user) => {
+  const body = bodySchema.safeParse(await readJson(req, 300_000));
+  if (!body.success) return fail("הבקשה לא תקינה", 400);
+  const { headers, sampleRows } = body.data;
 
-export async function POST(req: NextRequest) {
-  const client = makeClient();
-  if (!client) {
-    return NextResponse.json(
-      { mapping: {}, confidence: 0, explanation: "מפתח API חסר — מפה את העמודות ידנית", hasVariableRate: false, isAmortizationTable: false },
-      { status: 200 }
-    );
-  }
+  const client = aiClient();
+  if (!client) return manual("זיהוי אוטומטי לא מחובר, אפשר להתאים את העמודות ידנית");
+  if (!takeAiCall(user.id)) return manual("הגעת למספר הניתוחים היומי, אפשר להתאים את העמודות ידנית");
 
   try {
-    const { headers, sampleRows } = (await req.json()) as {
-      headers: string[];
-      sampleRows: string[][];
-    };
-
     const sampleStr = sampleRows
       .slice(0, 5)
       .map((row, i) => `שורה ${i + 1}: ${row.map((v, j) => `${headers[j]}="${v}"`).join(", ")}`)
@@ -101,43 +80,29 @@ ${LOAN_FIELDS.map((f) => `- ${f.key}: ${f.label}`).join("\n")}
   "variableRateNote": "הסבר על סוג הריבית שזוהה (אם רלוונטי)"
 }`;
 
-    const message = await callWithRetry(() =>
-      client.messages.create({
-        model: "claude-sonnet-4-6",
-        max_tokens: 1024,
+    const result = answerJson(
+      await client.messages.create({
+        model: aiModel(),
+        max_tokens: 4096,
         messages: [{ role: "user", content: prompt }],
       })
     );
 
-    const text = message.content[0].type === "text" ? message.content[0].text : "{}";
-    const cleaned = text.replace(/```json?\n?/g, "").replace(/```/g, "").trim();
-    const result = JSON.parse(cleaned);
-
-    const cleanMapping: Record<string, string | null> = {};
-    for (const [k, v] of Object.entries(result.mapping ?? {})) {
-      cleanMapping[k] = v && headers.includes(v as string) ? (v as string) : null;
+    const mapping: Record<string, string> = {};
+    for (const { key } of LOAN_FIELDS) {
+      const column = (result.mapping as Record<string, unknown> | undefined)?.[key];
+      if (typeof column === "string" && headers.includes(column)) mapping[key] = column;
     }
-
     return NextResponse.json({
-      mapping: cleanMapping,
-      confidence: result.confidence ?? 0.5,
-      explanation: result.explanation ?? "זיהוי אוטומטי",
-      isAmortizationTable: result.isAmortizationTable ?? false,
-      hasVariableRate: result.hasVariableRate ?? false,
-      variableRateNote: result.variableRateNote ?? "",
+      mapping,
+      confidence: Math.min(1, Math.max(0, Number(result.confidence) || 0.5)),
+      explanation: String(result.explanation ?? ""),
+      isAmortizationTable: result.isAmortizationTable === true,
+      hasVariableRate: result.hasVariableRate === true,
+      variableRateNote: String(result.variableRateNote ?? ""),
     });
   } catch (err) {
-    const e = err as { status?: number; error?: { type?: string } };
-    if (e.status === 529) {
-      return NextResponse.json(
-        { mapping: {}, confidence: 0, explanation: "שרת ה-AI עמוס כרגע — מפה ידנית", isAmortizationTable: false, hasVariableRate: false },
-        { status: 200 }
-      );
-    }
-    console.error("ai-mapping error:", err);
-    return NextResponse.json(
-      { mapping: {}, confidence: 0, explanation: "שגיאה בזיהוי AI — מפה ידנית", isAmortizationTable: false, hasVariableRate: false },
-      { status: 200 }
-    );
+    console.error("ai-mapping failed:", err instanceof Anthropic.APIError ? err.status : "bad answer");
+    return manual("הזיהוי האוטומטי לא הצליח, אפשר להתאים את העמודות ידנית");
   }
-}
+});

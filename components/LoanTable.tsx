@@ -5,7 +5,7 @@ import { Card } from "./ui/card";
 import { Button } from "./ui/button";
 import { Badge } from "./ui/badge";
 import { formatCurrency } from "@/lib/utils";
-import { calcRemainingMonths } from "@/lib/loanEngine";
+import { NEVER, calcRemainingMonths } from "@/lib/loanEngine";
 import { Pencil, Trash2, ChevronUp, ChevronDown, Plus, Eye } from "lucide-react";
 
 interface LoanTableProps {
@@ -13,7 +13,6 @@ interface LoanTableProps {
   onEdit: (loan: Loan) => void;
   onDelete: (id: string) => void;
   onAdd: () => void;
-  onReorder: (ids: string[]) => void;
   onDetail: (loan: Loan) => void;
 }
 
@@ -33,7 +32,7 @@ const STATUS_VARIANTS: Record<string, "success" | "warning" | "info" | "default"
   paid: "default",
 };
 
-export function LoanTable({ loans, onEdit, onDelete, onAdd, onReorder, onDetail }: LoanTableProps) {
+export function LoanTable({ loans, onEdit, onDelete, onAdd, onDetail }: LoanTableProps) {
   const [sortKey, setSortKey] = useState<SortKey>("currentBalance");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
 
@@ -110,7 +109,7 @@ export function LoanTable({ loans, onEdit, onDelete, onAdd, onReorder, onDetail 
                       </span>
                     </td>
                     <td className="px-3 py-3 text-slate-600">{formatCurrency(loan.monthlyPayment)}</td>
-                    <td className="px-3 py-3 text-slate-500">{months < 999 ? months : "∞"}</td>
+                    <td className="px-3 py-3 text-slate-500">{months < NEVER ? months : "∞"}</td>
                     <td className="px-3 py-3">
                       <Badge variant={STATUS_VARIANTS[loan.status] || "default"}>
                         {STATUS_LABELS[loan.status] || loan.status}
@@ -133,7 +132,7 @@ export function LoanTable({ loans, onEdit, onDelete, onAdd, onReorder, onDetail 
                           <Pencil size={14} />
                         </button>
                         <button
-                          onClick={() => onDelete(loan.id)}
+                          onClick={() => { if (window.confirm(`למחוק את "${loan.name}"?`)) onDelete(loan.id); }}
                           title="מחיקה"
                           className="p-1.5 rounded-lg hover:bg-red-50 text-slate-400 hover:text-red-600 transition-colors"
                         >

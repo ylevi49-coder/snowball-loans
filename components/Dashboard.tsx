@@ -1,8 +1,9 @@
 "use client";
-import { Loan, PayoffPlan } from "@/types";
+import type { Loan, PayoffPlan } from "@/types";
 import { Card } from "./ui/card";
 import { formatCurrency } from "@/lib/utils";
-import { calcRemainingMonths, calcTotalInterest, totalDebt, totalMonthlyPayment } from "@/lib/loanEngine";
+import { NEVER, calcRemainingMonths, calcTotalInterest, totalDebt, totalMonthlyPayment } from "@/lib/loanEngine";
+import { savings } from "@/lib/snowballEngine";
 import { TrendingDown, CreditCard, Percent, Calendar } from "lucide-react";
 
 interface DashboardProps {
@@ -16,12 +17,10 @@ export function Dashboard({ loans, optimized, baseline, strategyName }: Dashboar
   const activeLoans = loans.filter((l) => l.status === "active");
   const debt = totalDebt(loans);
   const monthlyPayment = totalMonthlyPayment(loans);
-  const totalInterest = activeLoans.reduce((s, l) => s + calcTotalInterest(l), 0);
-
-  const savedInterest =
-    baseline && optimized ? baseline.totalInterest - optimized.totalInterest : 0;
-  const savedMonths =
-    baseline && optimized ? baseline.totalMonths - optimized.totalMonths : 0;
+  const interests = activeLoans.map(calcTotalInterest);
+  const neverEnds = interests.filter((i) => i === null).length;
+  const totalInterest = interests.reduce<number>((s, i) => s + (i ?? 0), 0);
+  const saved = savings(optimized, baseline);
 
   const kpis = [
     {
@@ -41,15 +40,15 @@ export function Dashboard({ loans, optimized, baseline, strategyName }: Dashboar
     {
       icon: <Percent size={20} className="text-amber-600" />,
       label: "ריבית עתידית",
-      value: formatCurrency(totalInterest),
-      sub: "ללא אסטרטגיה",
+      value: neverEnds > 0 && neverEnds === activeLoans.length ? "—" : formatCurrency(totalInterest),
+      sub: neverEnds > 0 ? `לא כולל ${neverEnds === 1 ? "הלוואה אחת" : `${neverEnds} הלוואות`} שלא נגמרות` : "ללא אסטרטגיה",
       color: "border-amber-200 bg-amber-50",
     },
     {
       icon: <Calendar size={20} className="text-violet-600" />,
       label: "חיסכון ב" + strategyName,
-      value: savedInterest > 0 ? formatCurrency(savedInterest) : "—",
-      sub: savedMonths > 0 ? `${savedMonths} חודשים מוקדם יותר` : "חשב תוכנית לראות חיסכון",
+      value: saved && saved.interest > 0 ? formatCurrency(saved.interest) : "—",
+      sub: saved && saved.months > 0 ? `${saved.months} חודשים מוקדם יותר` : optimized ? "אין חיסכון להציג" : "חשב תוכנית לראות חיסכון",
       color: "border-violet-200 bg-violet-50",
     },
   ];
@@ -81,7 +80,7 @@ export function Dashboard({ loans, optimized, baseline, strategyName }: Dashboar
                   <div className="flex justify-between text-sm mb-1">
                     <span className="font-medium text-slate-700">{loan.name}</span>
                     <span className="text-slate-500">
-                      {formatCurrency(loan.currentBalance)} ({months < 999 ? `${months} חודשים` : "∞"})
+                      {formatCurrency(loan.currentBalance)} ({months < NEVER ? `${months} חודשים` : "לא נגמרת בתשלום הזה"})
                     </span>
                   </div>
                   <div className="h-2 bg-slate-100 rounded-full overflow-hidden">

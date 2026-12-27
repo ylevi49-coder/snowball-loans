@@ -6,7 +6,6 @@ import { Modal } from "./ui/modal";
 import { Button } from "./ui/button";
 import { Select } from "./ui/select";
 import { Badge } from "./ui/badge";
-import { v4 as uuidv4 } from "uuid";
 import { today } from "@/lib/utils";
 import {
   Upload, Sparkles, CheckCircle2, AlertTriangle,
@@ -21,7 +20,9 @@ interface PreviewLoan extends Partial<Loan> {
   _selected: boolean;
 }
 
-const SPREADSHEET_EXTS = [".xlsx", ".xls", ".csv", ".ods"];
+const SPREADSHEET_EXTS = [".xlsx", ".csv"];
+const OLD_EXTS = [".xls", ".ods"];
+const MAX_AI_FILE = 10 * 1024 * 1024;
 const ACCEPT = [...SPREADSHEET_EXTS, ".pdf", ".png", ".jpg", ".jpeg", ".webp"].join(",");
 
 const FIELD_OPTIONS = [
@@ -102,6 +103,10 @@ export function ImportWizard({ open, onClose, onImport }: ImportWizardProps) {
 
   const handleFile = useCallback(async (file: File) => {
     setError("");
+    if (OLD_EXTS.some((e) => file.name.toLowerCase().endsWith(e))) {
+      setError("זה סוג קובץ ישן. פתח אותו ב-Excel, בחר שמירה בשם וקובץ xlsx, ואז העלה את החדש");
+      return;
+    }
     setLoading(true);
     const fileKind = detectKind(file);
     setKind(fileKind);
@@ -119,7 +124,7 @@ export function ImportWizard({ open, onClose, onImport }: ImportWizardProps) {
           const res = await fetch("/api/ai-mapping", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ headers: h, sampleRows: rows.slice(0, 5) }),
+            body: JSON.stringify({ headers: h, sampleRows: rows.slice(0, 5).map((r) => r.map((c) => c.slice(0, 500))) }),
           });
           const json = await res.json();
           if (json.mapping && Object.keys(json.mapping).length > 0) {
@@ -140,6 +145,7 @@ export function ImportWizard({ open, onClose, onImport }: ImportWizardProps) {
         }
         setStep("mapping");
       } else {
+        if (file.size > MAX_AI_FILE) throw new Error("הקובץ גדול מדי. אפשר להעלות עד 10 מגה");
         setLoadingMsg("שולח ל-AI לניתוח...");
         const base64 = await fileToBase64(file);
         const rawType = fileKind === "pdf" ? "application/pdf" : (file.type || "image/png");
@@ -153,7 +159,7 @@ export function ImportWizard({ open, onClose, onImport }: ImportWizardProps) {
         });
         const json = await res.json();
 
-        if (res.status === 400 || res.status === 401 || json.error === "NO_API_KEY") {
+        if (json.error === "NO_API_KEY") {
           setError("NO_API_KEY");
           return;
         }
@@ -188,6 +194,7 @@ export function ImportWizard({ open, onClose, onImport }: ImportWizardProps) {
   };
   const handleInput = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = ""; // so choosing the same file again works
     if (file) handleFile(file);
   };
 
@@ -223,7 +230,7 @@ export function ImportWizard({ open, onClose, onImport }: ImportWizardProps) {
   const handleImport = () => {
     const chosen = previewLoans.filter((l) => l._selected);
     const fullLoans: Loan[] = chosen.map((l, i) => ({
-      id: uuidv4(),
+      id: crypto.randomUUID(),
       name: l.name || `הלוואה ${i + 1}`,
       originalAmount: l.originalAmount ?? l.currentBalance ?? 0,
       currentBalance: l.currentBalance ?? 0,
@@ -231,7 +238,7 @@ export function ImportWizard({ open, onClose, onImport }: ImportWizardProps) {
       monthlyPayment: l.monthlyPayment ?? 0,
       status: "active" as const,
       priority: i + 1,
-      startDate: today(),
+      startDate: l.startDate || today(),
       notes: l.notes ?? "",
       rateType: l.rateType,
       rateMin: l.rateMin,
@@ -319,7 +326,7 @@ export function ImportWizard({ open, onClose, onImport }: ImportWizardProps) {
                   שרת ה-AI עמוס כרגע
                 </div>
                 <p className="text-sm text-orange-700">
-                  המערכת ניסתה 3 פעמים ולא הצליחה. ניתן לנסות שוב בעוד מספר שניות, או לייבא קובץ Excel במקום.
+                  אפשר לנסות שוב בעוד מספר שניות, או לייבא קובץ Excel במקום.
                 </p>
                 <div className="flex gap-2">
                   <Button variant="primary" size="sm" onClick={() => { setError(""); }}>
@@ -332,15 +339,9 @@ export function ImportWizard({ open, onClose, onImport }: ImportWizardProps) {
               <div className="p-5 bg-amber-50 border border-amber-200 rounded-2xl space-y-3">
                 <div className="flex items-center gap-2 text-amber-800 font-bold">
                   <KeyRound size={18} className="text-amber-600" />
-                  נדרש מפתח Anthropic API לניתוח PDF / תמונות
+                  קריאת PDF ותמונות עדיין לא מחוברת
                 </div>
-                <ol className="text-sm text-amber-800 space-y-1.5 list-decimal list-inside">
-                  <li>היכנס ל-<span className="font-mono bg-amber-100 px-1 rounded">console.anthropic.com</span></li>
-                  <li>צור מפתח API חדש</li>
-                  <li>פתח <span className="font-mono bg-amber-100 px-1 rounded">.env.local</span> בתיקיית הפרויקט</li>
-                  <li>הוסף: <span className="font-mono bg-amber-100 px-1 rounded">ANTHROPIC_API_KEY=sk-ant-api...</span></li>
-                  <li>הפעל מחדש: <span className="font-mono bg-amber-100 px-1 rounded">npm run dev</span></li>
-                </ol>
+                <p className="text-sm text-amber-800">אפשר להעלות קובץ Excel או CSV, או להוסיף הלוואה ידנית.</p>
                 <Button variant="secondary" size="sm" onClick={() => setError("")}>חזור לייבוא Excel</Button>
               </div>
             ) : error ? (
@@ -444,7 +445,7 @@ export function ImportWizard({ open, onClose, onImport }: ImportWizardProps) {
                 </div>
               </div>
             )}
-            {(variableDetected || rateInfo) && (
+            {variableDetected && (
               <div className="p-3 bg-violet-50 border border-violet-200 rounded-xl flex items-start gap-2">
                 <Activity size={16} className="text-violet-600 shrink-0 mt-0.5" />
                 <div>

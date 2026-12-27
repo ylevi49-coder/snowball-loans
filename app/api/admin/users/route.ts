@@ -1,74 +1,35 @@
-import { createClient } from "@supabase/supabase-js";
-import { createServerClient } from "@supabase/ssr";
-import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
+import { guarded } from "@/lib/api";
+import { db } from "@/lib/db";
+import type { Loan } from "@/types";
 
-const ADMIN_EMAILS = ["ylevi49@gmail.com"];
-
-export async function GET() {
-  const cookieStore = await cookies();
-  const supabase = createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    {
-      cookies: {
-        getAll()             { return cookieStore.getAll(); },
-        setAll(cookiesToSet) {
-          cookiesToSet.forEach(({ name, value, options }) =>
-            cookieStore.set(name, value, options)
-          );
-        },
-      },
-    }
-  );
-
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user || !ADMIN_EMAILS.includes(user.email ?? "")) {
-    return NextResponse.json({ error: "אין הרשאות גישה" }, { status: 403 });
-  }
-
-  const adminClient = createClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.SUPABASE_SERVICE_ROLE_KEY!,
-    { auth: { autoRefreshToken: false, persistSession: false } }
-  );
-
-  const { data: { users }, error: usersError } = await adminClient.auth.admin.listUsers();
-  if (usersError) {
-    return NextResponse.json({ error: usersError.message }, { status: 500 });
-  }
-
-  const { data: loanRecords } = await adminClient
-    .from("loans")
-    .select("user_id, data, updated_at");
-
-  const loanMap = Object.fromEntries(
-    (loanRecords ?? []).map((r) => [r.user_id, r])
-  );
-
-  const result = users.map((u) => {
-    const loans = (loanMap[u.id]?.data ?? []) as Record<string, unknown>[];
-    const totalDebt = loans.reduce(
-      (sum, l) => sum + ((l.currentBalance as number) ?? 0),
-      0
+export const GET = guarded(
+  async () => {
+    const { rows } = await db().query(
+      `select u.id, u.email, u.role, u.banned, u."createdAt", l.data, l.updated_at,
+              exists (select 1 from accounts a where a."userId" = u.id and a.password is not null) as has_password,
+              (select max(s."createdAt") from sessions s where s."userId" = u.id) as last_sign_in
+       from users u left join loans l on l.user_id = u.id
+       order by u."createdAt"`
     );
-    // banned_until is null/undefined when not banned
-    const bannedUntil = (u as unknown as Record<string, unknown>).banned_until as string | null ?? null;
-    const isBanned = !!bannedUntil && new Date(bannedUntil) > new Date();
-
-    return {
-      id:              u.id,
-      email:           u.email ?? "",
-      created_at:      u.created_at,
-      last_sign_in_at: u.last_sign_in_at ?? null,
-      provider:        (u.app_metadata?.provider as string) ?? "email",
-      loanCount:       loans.length,
-      totalDebt,
-      loans,
-      updatedAt:       loanMap[u.id]?.updated_at ?? null,
-      isBanned,
-    };
-  });
-
-  return NextResponse.json({ users: result });
-}
+    const users = rows.map((r) => {
+      const loans: Loan[] = r.data ?? [];
+      return {
+        id: r.id,
+        email: r.email,
+        created_at: r.createdAt,
+        last_sign_in_at: r.last_sign_in,
+        isAdmin: r.role === "admin",
+        hasPassword: r.has_password,
+        loanCount: loans.length,
+        totalDebt: loans.filter((l) => l.status === "active").reduce((s, l) => s + l.currentBalance, 0),
+        // The imported payment tables are long and the list doesn't show them.
+        loans: loans.map(({ importedSchedule: _, ...l }) => l),
+        updatedAt: r.updated_at,
+        isBanned: r.banned,
+      };
+    });
+    return NextResponse.json({ users });
+  },
+  { admin: true }
+);

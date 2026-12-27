@@ -1,26 +1,19 @@
 "use client";
 import { PayoffPlan, PayoffStrategy } from "@/types";
 import { Card } from "./ui/card";
-import { formatCurrency } from "@/lib/utils";
+import { formatCurrency, formatDate } from "@/lib/utils";
 import { Badge } from "./ui/badge";
+import { savings } from "@/lib/snowballEngine";
 
 interface ScenarioComparisonProps {
   baseline: PayoffPlan | null;
-  optimized: PayoffPlan | null;
   snowball: PayoffPlan | null;
   avalanche: PayoffPlan | null;
   currentStrategy: PayoffStrategy | "baseline";
 }
 
-const STRATEGY_LABELS: Record<string, string> = {
-  baseline: "ללא אסטרטגיה",
-  snowball: "כדור שלג",
-  avalanche: "מפולת",
-};
-
 export function ScenarioComparison({
   baseline,
-  optimized,
   snowball,
   avalanche,
   currentStrategy,
@@ -46,15 +39,9 @@ export function ScenarioComparison({
       <div className="grid gap-4">
         {plans.map(({ key, plan, label }) => {
           if (!plan) return null;
-          const savingsVsBaseline =
-            baseline && key !== "baseline"
-              ? baseline.totalInterest - plan.totalInterest
-              : 0;
-          const monthsSaved =
-            baseline && key !== "baseline"
-              ? baseline.totalMonths - plan.totalMonths
-              : 0;
-          const isCurrent = key === currentStrategy || (key === "baseline" && !currentStrategy);
+          const saved = key === "baseline" ? null : savings(plan, baseline);
+          const ends = plan.unpaidLoans.length === 0;
+          const isCurrent = key === currentStrategy;
 
           return (
             <Card key={key} className={`p-5 ${isCurrent ? "ring-2 ring-blue-400" : ""}`}>
@@ -64,11 +51,11 @@ export function ScenarioComparison({
                     {label}
                     {isCurrent && <Badge variant="info">נוכחית</Badge>}
                   </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">סיום: {plan.payoffDate}</p>
+                  <p className="text-xs text-slate-500 mt-0.5">{ends ? `סיום: ${formatDate(plan.payoffDate)}` : `לא נגמרות: ${plan.unpaidLoans.join(", ")}`}</p>
                 </div>
-                {savingsVsBaseline > 0 && (
+                {saved && saved.interest > 0 && (
                   <Badge variant="success">
-                    חיסכון: {formatCurrency(savingsVsBaseline)}
+                    חיסכון: {formatCurrency(saved.interest)}
                   </Badge>
                 )}
               </div>
@@ -76,21 +63,21 @@ export function ScenarioComparison({
               <div className="grid grid-cols-3 gap-3">
                 <div className="bg-slate-50 rounded-xl p-3 text-center">
                   <p className="text-xs text-slate-500">ריבית כוללת</p>
-                  <p className="font-bold text-amber-700 text-lg">{formatCurrency(plan.totalInterest)}</p>
+                  <p className="font-bold text-amber-700 text-lg">{ends ? formatCurrency(plan.totalInterest) : "—"}</p>
                 </div>
                 <div className="bg-slate-50 rounded-xl p-3 text-center">
                   <p className="text-xs text-slate-500">חודשים לסיום</p>
-                  <p className="font-bold text-blue-700 text-lg">{plan.totalMonths}</p>
+                  <p className="font-bold text-blue-700 text-lg">{ends ? plan.totalMonths : "—"}</p>
                 </div>
                 <div className="bg-slate-50 rounded-xl p-3 text-center">
                   <p className="text-xs text-slate-500">סה"כ תשלומים</p>
-                  <p className="font-bold text-slate-700 text-lg">{formatCurrency(plan.totalPaid)}</p>
+                  <p className="font-bold text-slate-700 text-lg">{ends ? formatCurrency(plan.totalPaid) : "—"}</p>
                 </div>
               </div>
 
-              {monthsSaved > 0 && (
+              {saved && saved.months > 0 && (
                 <p className="text-xs text-emerald-600 mt-2 font-medium">
-                  ✓ {monthsSaved} חודשים מוקדם יותר מהבסיס
+                  ✓ {saved.months} חודשים מוקדם יותר מהבסיס
                 </p>
               )}
             </Card>

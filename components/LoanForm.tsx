@@ -4,7 +4,6 @@ import { Loan, LoanStatus } from "@/types";
 import { Modal } from "./ui/modal";
 import { Button } from "./ui/button";
 import { today } from "@/lib/utils";
-import { v4 as uuidv4 } from "uuid";
 
 interface LoanFormProps {
   open: boolean;
@@ -35,8 +34,9 @@ export function LoanForm({ open, onClose, onSave, loan }: LoanFormProps) {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const now = loan?.id ?? uuidv4();
+    const now = loan?.id ?? crypto.randomUUID();
     onSave({
+      ...loan, // keeps the imported table and the rate details
       id: now,
       name: form.name || "הלוואה חדשה",
       originalAmount: Number(form.originalAmount) || Number(form.currentBalance) || 0,
@@ -58,11 +58,13 @@ export function LoanForm({ open, onClose, onSave, loan }: LoanFormProps) {
     placeholder = ""
   ) => (
     <div>
-      <label className="block text-sm font-medium text-slate-700 mb-1">{label}</label>
+      <label htmlFor={`loan-${key}`} className="block text-sm font-medium text-slate-700 mb-1">{label}</label>
       <input
+        id={`loan-${key}`}
         type={type}
+        {...(type === "number" ? { min: 0, step: "any", inputMode: "decimal" as const } : { maxLength: 200 })}
         value={(form[key] as string | number) ?? ""}
-        onChange={(e) => set(key, type === "number" ? e.target.value : e.target.value)}
+        onChange={(e) => set(key, e.target.value)}
         placeholder={placeholder}
         className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-400"
       />

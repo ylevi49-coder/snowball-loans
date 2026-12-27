@@ -1,5 +1,5 @@
-import type * as XLSXType from "xlsx";
-import { Loan, ImportedPaymentRow, VariableRateAnalysis } from "@/types";
+import type { Loan, ImportedPaymentRow, VariableRateAnalysis } from "@/types";
+import { today } from "./utils";
 
 export interface ParsedFile {
   headers: string[];
@@ -7,73 +7,119 @@ export interface ParsedFile {
   rawData: Record<string, string>[];
 }
 
-async function getXLSX(): Promise<typeof XLSXType> {
-  const mod = await import("xlsx");
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return ("default" in mod ? (mod as any).default : mod) as typeof XLSXType;
+type Cell = string | number | boolean | Date | null | undefined;
+
+const pad = (n: number) => String(n).padStart(2, "0");
+
+function cellText(c: Cell): string {
+  if (c === null || c === undefined) return "";
+  // Excel dates arrive as UTC midnight.
+  if (c instanceof Date) return `${c.getUTCFullYear()}-${pad(c.getUTCMonth() + 1)}-${pad(c.getUTCDate())}`;
+  if (typeof c === "number") return String(Math.round(c * 1e8) / 1e8);
+  return String(c).trim();
 }
 
-function readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const result = e.target?.result;
-      if (result instanceof ArrayBuffer) resolve(result);
-      else reject(new Error("לא ניתן לקרוא את הקובץ"));
-    };
-    reader.onerror = () => reject(new Error("שגיאה בקריאת הקובץ"));
-    reader.readAsArrayBuffer(file);
-  });
+/** Splits CSV text into rows. Handles quotes, line breaks inside quotes, and , ; or tab as separator. */
+export function parseCsv(text: string): string[][] {
+  const src = text.replace(/^\uFEFF/, "");
+  const firstLine = src.slice(0, src.search(/\r|\n|$/));
+  const sep = ["\t", ";", ","].reduce((best, c) => (firstLine.split(c).length > firstLine.split(best).length ? c : best), ",");
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let quoted = false;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (quoted) {
+      if (c === '"' && src[i + 1] === '"') { cell += '"'; i++; }
+      else if (c === '"') quoted = false;
+      else cell += c;
+    } else if (c === '"' && cell.trim() === "") { quoted = true; cell = ""; }
+    else if (c === sep) { row.push(cell); cell = ""; }
+    else if (c === "\n" || c === "\r") {
+      if (c === "\r" && src[i + 1] === "\n") i++;
+      row.push(cell); rows.push(row); row = []; cell = "";
+    } else cell += c;
+  }
+  if (cell !== "" || row.length > 0) { row.push(cell); rows.push(row); }
+  return rows;
+}
+
+/** Hebrew CSV files from older Excel versions are saved as windows-1255 and not UTF-8. */
+function decodeText(buffer: ArrayBuffer): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+  } catch {
+    return new TextDecoder("windows-1255").decode(buffer);
+  }
 }
 
 export async function parseFile(file: File): Promise<ParsedFile> {
-  const XLSX = await getXLSX();
-  const buffer = await readFileAsArrayBuffer(file);
-  const data = new Uint8Array(buffer);
+  if (file.name.toLowerCase().endsWith(".csv")) {
+    return tableFromRows(parseCsv(decodeText(await file.arrayBuffer())));
+  }
+  const { readSheet } = await import("read-excel-file/browser");
+  let sheet: Cell[][];
+  try {
+    sheet = (await readSheet(file, { worker: false } as never)) as Cell[][];
+  } catch {
+    throw new Error("לא הצלחתי לקרוא את הקובץ. פתח אותו ב-Excel ושמור בשם כקובץ xlsx, ואז נסה שוב");
+  }
+  return tableFromRows(sheet);
+}
 
-  const workbook = XLSX.read(data, { type: "array", cellDates: true });
-  const sheetName = workbook.SheetNames[0];
-  if (!sheetName) throw new Error("הקובץ ריק — לא נמצאה גיליון");
-
-  const sheet = workbook.Sheets[sheetName];
-  const json: string[][] = XLSX.utils.sheet_to_json(sheet, {
-    header: 1,
-    raw: false,
-    defval: "",
-  });
-
-  const headerRowIdx = json.findIndex((row) =>
-    row.some((c) => String(c).trim() !== "")
-  );
+/** Finds the header row (the first with two filled cells) and keeps every value under its own column. */
+export function tableFromRows(sheet: Cell[][]): ParsedFile {
+  const json = sheet.map((row) => row.map(cellText));
+  const headerRowIdx = json.findIndex((row) => row.filter((c) => c !== "").length >= 2);
   if (headerRowIdx === -1 || json.length <= headerRowIdx + 1) {
     throw new Error("הקובץ ריק או חסרות שורות נתונים");
   }
 
-  const headers = json[headerRowIdx]
-    .map((h) => String(h).trim())
-    .filter(Boolean);
-  const dataRows = json.slice(headerRowIdx + 1);
+  const seen = new Map<string, number>();
+  const columns = json[headerRowIdx]
+    .map((name, index) => ({ name, index }))
+    .filter((c) => c.name !== "")
+    .map((c) => {
+      const n = (seen.get(c.name) ?? 0) + 1;
+      seen.set(c.name, n);
+      return { index: c.index, name: n > 1 ? `${c.name} (${n})` : c.name };
+    });
 
-  const rows = dataRows
-    .filter((row) => row.some((c) => String(c).trim() !== ""))
-    .map((row) => headers.map((_, i) => String(row[i] ?? "").trim()));
-
-  const rawData = rows.map((row) => {
-    const obj: Record<string, string> = {};
-    headers.forEach((h, i) => { obj[h] = row[i] ?? ""; });
-    return obj;
-  });
-
+  const rows = json
+    .slice(headerRowIdx + 1)
+    .map((row) => columns.map((c) => row[c.index] ?? ""))
+    .filter((row) => row.some((c) => c !== ""));
   if (rows.length === 0) throw new Error("לא נמצאו שורות נתונים לאחר כותרת");
 
+  const headers = columns.map((c) => c.name);
+  const rawData = rows.map((row) => Object.fromEntries(headers.map((h, i) => [h, row[i]])));
   return { headers, rows, rawData };
 }
 
 export function parseNum(raw: string | undefined): number | null {
   if (!raw) return null;
-  const cleaned = raw.replace(/[,\s₪$€£]/g, "").replace(/%$/, "");
+  const cleaned = raw.replace(/[,\s₪$€£\u200e\u200f]/g, "").replace(/%$/, "");
   const n = parseFloat(cleaned);
   return isNaN(n) ? null : n;
+}
+
+/** A yearly rate in percent. Excel keeps 4.5% as 0.045, but a cell that says "0.5%" already is in percent. */
+export function parseRate(raw: string | undefined): number | null {
+  const v = parseNum(raw);
+  if (v === null) return null;
+  return v > 0 && v < 0.3 && !raw!.includes("%") ? Math.round(v * 1e6) / 1e4 : v;
+}
+
+/** Reads 2026-05-31, 31/05/2026, 31.5.26 and similar (day first). Returns YYYY-MM-DD or null. */
+export function parseDate(raw: string | undefined): string | null {
+  const t = (raw ?? "").trim();
+  const iso = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  const local = t.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4}|\d{2})$/);
+  const [y, m, d] = iso ? [iso[1], iso[2], iso[3]].map(Number) : local ? [local[3], local[2], local[1]].map(Number) : [0, 0, 0];
+  const year = y > 0 && y < 100 ? 2000 + y : y;
+  if (!year || m < 1 || m > 12 || d < 1 || d > 31) return null;
+  return `${year}-${pad(m)}-${pad(d)}`;
 }
 
 export function analyzeVariableRate(
@@ -193,11 +239,8 @@ function loanFromRow(
     if (v !== null) loan.currentBalance = v;
   }
   if (mapping.annualInterestRate) {
-    let v = parseNum(row[mapping.annualInterestRate]);
-    if (v !== null) {
-      if (v > 0 && v < 1) v = v * 100;
-      loan.annualInterestRate = v;
-    }
+    const v = parseRate(row[mapping.annualInterestRate]);
+    if (v !== null) loan.annualInterestRate = v;
   }
   if (!loan.annualInterestRate && mapping.monthlyInterestAmount && mapping.currentBalance) {
     const interest = parseNum(row[mapping.monthlyInterestAmount]);
@@ -226,19 +269,27 @@ function applyAmortizationMapping(
   const schedule = buildImportedSchedule(rawData, mapping);
   if (schedule.length === 0) return [];
 
+  // A bank table starts at the first payment, which may be years ago. Today's state is the last row up to today.
+  const now = today();
+  let current = 0;
+  rawData.forEach((row, i) => {
+    const date = mapping.paymentDate ? parseDate(row[mapping.paymentDate]) : null;
+    if (date && date <= now) current = i;
+  });
   const firstRow = rawData[0];
+  const row = rawData[current];
   const name = mapping.name ? firstRow[mapping.name]?.trim() : undefined;
-  const currentBalance =
-    (mapping.currentBalance ? parseNum(firstRow[mapping.currentBalance]) : null) ??
-    schedule[0]?.balance ?? 0;
+  const balanceAt = (r: Record<string, string>) => (mapping.currentBalance ? parseNum(r[mapping.currentBalance]) : null);
+  const numAt = (field: string) => (mapping[field] ? parseNum(row[mapping[field]]) : null);
+  const currentBalance = balanceAt(row) ?? 0;
+  const originalAmount = (mapping.originalAmount ? parseNum(firstRow[mapping.originalAmount]) : null) ?? balanceAt(firstRow) ?? currentBalance;
   const annualInterestRate =
-    (mapping.annualInterestRate ? parseNum(firstRow[mapping.annualInterestRate]) ?? null : null) ??
-    analysis.avgRate;
-  const monthlyPayment =
-    schedule[0]?.payment ?? ((schedule[0]?.principal ?? 0) + (schedule[0]?.interest ?? 0));
+    (mapping.annualInterestRate ? parseRate(row[mapping.annualInterestRate]) : null) ?? analysis.avgRate;
+  const monthlyPayment = numAt("monthlyPayment") ?? (numAt("principalAmount") ?? 0) + (numAt("monthlyInterestAmount") ?? 0);
 
   const loan: Partial<Loan> = {
     name: name || "הלוואה מיובאת",
+    originalAmount,
     currentBalance,
     annualInterestRate,
     monthlyPayment,
