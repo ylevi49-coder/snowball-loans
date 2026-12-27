@@ -1,23 +1,30 @@
 "use client";
+import { useMemo } from "react";
 import type { Loan, PayoffPlan } from "@/types";
 import { Card } from "./ui/card";
-import { formatCurrency } from "@/lib/utils";
-import { NEVER, calcRemainingMonths, calcTotalInterest, totalDebt, totalMonthlyPayment } from "@/lib/loanEngine";
+import { count, formatCurrency, months as monthsText } from "@/lib/utils";
+import { NEVER, payAlone, totalDebt, totalMonthlyPayment } from "@/lib/loanEngine";
 import { savings } from "@/lib/snowballEngine";
 import { TrendingDown, CreditCard, Percent, Calendar } from "lucide-react";
 
 interface DashboardProps {
   loans: Loan[];
+  /** The first month of the plan, so that months mean the same everywhere. */
+  start: string;
   optimized: PayoffPlan | null;
   baseline: PayoffPlan | null;
   strategyName: string;
 }
 
-export function Dashboard({ loans, optimized, baseline, strategyName }: DashboardProps) {
-  const activeLoans = loans.filter((l) => l.status === "active");
+export function Dashboard({ loans, start, optimized, baseline, strategyName }: DashboardProps) {
+  const activeLoans = loans.filter((l) => l.status === "active" && l.currentBalance > 0);
+  const waiting = loans.filter((l) => l.status === "grace" || l.status === "frozen");
   const debt = totalDebt(loans);
   const monthlyPayment = totalMonthlyPayment(loans);
-  const interests = activeLoans.map(calcTotalInterest);
+  // Doesn't depend on the extra payment, so typing there stays fast.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const alone = useMemo(() => new Map(activeLoans.map((l) => [l.id, payAlone(l, start)])), [loans, start]);
+  const interests = activeLoans.map((l) => alone.get(l.id)?.interest ?? null);
   const neverEnds = interests.filter((i) => i === null).length;
   const totalInterest = interests.reduce<number>((s, i) => s + (i ?? 0), 0);
   const saved = savings(optimized, baseline);
@@ -27,28 +34,28 @@ export function Dashboard({ loans, optimized, baseline, strategyName }: Dashboar
       icon: <CreditCard size={20} className="text-blue-600" />,
       label: "יתרה כוללת",
       value: formatCurrency(debt),
-      sub: `${activeLoans.length} הלוואות פעילות`,
+      sub: count(activeLoans.length, "הלוואה פעילה אחת", "הלוואות פעילות") + (waiting.length > 0 ? `, ועוד ${count(waiting.length, "אחת", "")} בגרייס או קפואות`.replace(/ {2,}/g, " ") : ""),
       color: "border-blue-200 bg-blue-50",
     },
     {
       icon: <TrendingDown size={20} className="text-emerald-600" />,
       label: "תשלום חודשי",
       value: formatCurrency(monthlyPayment),
-      sub: "סך כל ההלוואות",
+      sub: "סך ההלוואות הפעילות",
       color: "border-emerald-200 bg-emerald-50",
     },
     {
       icon: <Percent size={20} className="text-amber-600" />,
       label: "ריבית עתידית",
       value: neverEnds > 0 && neverEnds === activeLoans.length ? "—" : formatCurrency(totalInterest),
-      sub: neverEnds > 0 ? `לא כולל ${neverEnds === 1 ? "הלוואה אחת" : `${neverEnds} הלוואות`} שלא נגמרות` : "ללא אסטרטגיה",
+      sub: neverEnds > 0 ? `לא כולל ${neverEnds === 1 ? "הלוואה אחת" : `${neverEnds} הלוואות`} שלא נגמרות` + "" : "אם משלמים רק את התשלום הרגיל",
       color: "border-amber-200 bg-amber-50",
     },
     {
       icon: <Calendar size={20} className="text-violet-600" />,
-      label: "חיסכון ב" + strategyName,
+      label: optimized ? `חיסכון ב${strategyName}` : "חיסכון",
       value: saved && saved.interest > 0 ? formatCurrency(saved.interest) : "—",
-      sub: saved && saved.months > 0 ? `${saved.months} חודשים מוקדם יותר` : optimized ? "אין חיסכון להציג" : "חשב תוכנית לראות חיסכון",
+      sub: saved && saved.months > 0 ? `${monthsText(saved.months)} מוקדם יותר` : saved && saved.interest > 0 ? "באותו מועד סיום" : optimized ? "אין חיסכון להציג. אפשר להוסיף תשלום חודשי" : "בוחרים כדור שלג או מפולת כדי לראות",
       color: "border-violet-200 bg-violet-50",
     },
   ];
@@ -63,7 +70,7 @@ export function Dashboard({ loans, optimized, baseline, strategyName }: Dashboar
             </div>
             <p className="text-2xl font-bold text-slate-800">{kpi.value}</p>
             <p className="text-xs text-slate-500 mt-1">{kpi.label}</p>
-            <p className="text-xs text-slate-400 mt-0.5">{kpi.sub}</p>
+            <p className="text-xs text-slate-500 mt-0.5">{kpi.sub}</p>
           </Card>
         ))}
       </div>
@@ -73,14 +80,14 @@ export function Dashboard({ loans, optimized, baseline, strategyName }: Dashboar
           <h3 className="font-bold text-slate-700 mb-4">פירוט הלוואות</h3>
           <div className="space-y-3">
             {activeLoans.map((loan) => {
-              const months = calcRemainingMonths(loan);
+              const months = alone.get(loan.id)?.months ?? NEVER;
               const pct = debt > 0 ? (loan.currentBalance / debt) * 100 : 0;
               return (
                 <div key={loan.id}>
-                  <div className="flex justify-between text-sm mb-1">
+                  <div className="flex flex-wrap justify-between gap-x-3 text-sm mb-1">
                     <span className="font-medium text-slate-700">{loan.name}</span>
                     <span className="text-slate-500">
-                      {formatCurrency(loan.currentBalance)} ({months < NEVER ? `${months} חודשים` : "לא נגמרת בתשלום הזה"})
+                      {formatCurrency(loan.currentBalance)} ({months < NEVER ? monthsText(months) : "לא נגמרת בתשלום הזה"})
                     </span>
                   </div>
                   <div className="h-2 bg-slate-100 rounded-full overflow-hidden">

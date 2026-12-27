@@ -6,5 +6,6 @@ import { MyWorkspace } from "@/components/MyWorkspace";
 export default async function Home() {
   const user = await currentUser();
   if (!user) redirect("/login");
-  return <MyWorkspace email={user.email} isAdmin={user.isAdmin} initialLoans={await getLoans(user.id)} />;
+  const { loans, version } = await getLoans(user.id);
+  return <MyWorkspace email={user.email} isAdmin={user.isAdmin} initialLoans={loans} version={version} />;
 }

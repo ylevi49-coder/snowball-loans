@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { runBaselineSimulation, runPayoffSimulation, savings } from "@/lib/snowballEngine";
+import { planStart, runBaselineSimulation, runPayoffSimulation, savings } from "@/lib/snowballEngine";
 import { calcRemainingMonths, calcTotalInterest, NEVER } from "@/lib/loanEngine";
-import { addMonths, csvCell, escapeHtml, formatDate, today } from "@/lib/utils";
-import type { Loan } from "@/types";
+import { addMonths, csvCell, escapeHtml, formatDate, today, wholeMonths } from "@/lib/utils";
+import { totalDebt, totalMonthlyPayment } from "@/lib/loanEngine";
+import { movedOn, withNumbers } from "@/lib/editLoan";
+import { atToday, balanceAfter } from "@/lib/schedule";
+import type { ImportedPaymentRow, Loan } from "@/types";
 
 const loan = (id: string, currentBalance: number, annualInterestRate: number, monthlyPayment: number, extra: Partial<Loan> = {}): Loan => ({
   id, name: id, originalAmount: currentBalance, currentBalance, annualInterestRate, monthlyPayment,
@@ -17,8 +20,9 @@ test("no interest: months, totals and end date are exact", () => {
   expect(p.totalMonths).toBe(4);
   expect(p.totalPaid).toBe(1000);
   expect(p.totalInterest).toBe(0);
-  expect(p.payoffDate).toBe("2026-04-30");
-  expect(p.monthlyActions.map((a) => a.date)).toEqual(["2026-01-31", "2026-02-28", "2026-03-31", "2026-04-30"]);
+  // The first payment carries a full month of interest, so it is a month from now.
+  expect(p.payoffDate.slice(0, 7)).toBe("2026-05");
+  expect(p.monthlyActions.map((a) => a.date.slice(0, 7))).toEqual(["2026-02", "2026-03", "2026-04", "2026-05"]);
 });
 
 test("matches the standard loan formula", () => {
@@ -80,4 +84,160 @@ test("text from a loan name can't become code or a formula", () => {
   expect(csvCell("=HYPERLINK(1)")).toBe(`"'=HYPERLINK(1)"`);
   expect(csvCell('a "b"')).toBe('"a ""b"""');
   expect(csvCell("-5.00", true)).toBe('"-5.00"');
+});
+
+/* ── Loans with a bank table. The right numbers come from the table itself or from a separate calculation. ── */
+
+interface Kind { rate?: (k: number) => number; cpi?: number; fee?: number; step?: number; firstDays?: number; grace?: number; end?: "bullet" | "principal"; from?: string }
+/** A made-up bank table, written from the definitions and rounded to the agora like a bank does. */
+function bank(amount: number, n: number, kind: Kind = {}): ImportedPaymentRow[] {
+  const { rate = () => 6, cpi = 0, fee = 0, step = 1, firstDays, grace = 0, end, from = "2026-02-10" } = kind;
+  const r2 = (x: number) => Math.round(x * 100) / 100;
+  let b = amount;
+  return Array.from({ length: n }, (_, k) => {
+    if (k > 0) b = r2(b * (1 + cpi / 1200));
+    const r = (rate(k) * step) / 1200;
+    const interest = r2(k === 0 && firstDays ? (b * rate(k) * firstDays) / 36500 : b * r);
+    const usual = r2(b * r);
+    const equal = r === 0 ? b / (n - k) : (b * r) / (1 - (1 + r) ** -(n - k));
+    const principal = k === n - 1 ? b : k < grace || end === "bullet" ? 0 : end === "principal" ? r2(amount / n) : r2(equal - usual);
+    b = r2(b - principal);
+    return { date: addMonths(from, k * step), payment: r2(principal + interest + fee), principal, interest, balance: b, annualRate: rate(k) };
+  });
+}
+const table = (id: string, rows: ImportedPaymentRow[], extra: Partial<Loan> = {}) =>
+  atToday(loan(id, rows[0].balance! + rows[0].principal!, rows[0].annualRate!, rows[0].payment!, { importedSchedule: rows, useSchedule: true, ...extra }));
+const sum = (rows: ImportedPaymentRow[], f: "interest" | "payment") => rows.reduce((t, r) => t + r[f]!, 0);
+
+test.each<[string, number, number, Kind]>([
+  ["equal payments", 300000, 120, {}],
+  ["equal principal", 300000, 120, { end: "principal" }],
+  ["everything at the end", 200000, 24, { end: "bullet" }],
+  ["interest only at first", 200000, 60, { grace: 12 }],
+  ["a rate that changes by date", 400000, 120, { rate: (k) => [4.5, 5.25, 6, 5.5][Math.min(3, Math.floor(k / 24))] }],
+  ["linked to an index", 1000000, 240, { rate: () => 3, cpi: 2.5 }],
+  ["insurance inside the payment", 1000000, 240, { rate: () => 5, fee: 120 }],
+  ["a short first period", 1000000, 240, { rate: () => 5, firstDays: 10 }],
+  ["payments every three months", 100000, 20, { step: 3 }],
+  ["a loan that starts later", 100000, 24, { from: "2026-08-10" }],
+  ["no interest", 24000, 24, { rate: () => 0 }],
+])("without extra money the plan is the bank's own table: %s", (_, amount, n, kind) => {
+  const rows = bank(amount, n, kind);
+  const p = runBaselineSimulation([table("a", rows)]);
+  expect(Math.abs(p.totalInterest - sum(rows, "interest"))).toBeLessThan(2);
+  expect(Math.abs(p.totalPaid - sum(rows, "payment"))).toBeLessThan(2);
+  expect(p.payoffDate.slice(0, 7)).toBe(rows[n - 1].date!.slice(0, 7));
+  for (const a of p.monthlyActions.flatMap((m) => m.actions)) expect(Math.abs(a.payment - a.principal - a.interest - a.other)).toBeLessThan(0.01);
+});
+
+test("one big payment at the end is not money for every month after it", () => {
+  const p = runPayoffSimulation([table("bullet", bank(100000, 3, { end: "bullet" })), loan("car", 300000, 5, 3000)], 0, "snowball");
+  expect(p.monthlyActions.slice(0, 5).map((a) => Math.round(a.totalPayment))).toEqual([3500, 3500, 103500, 3500, 3500]);
+  // Before: 6 months and a saving of 82,755.
+  expect([p.totalMonths, p.totalInterest]).toEqual([107, 74235]);
+});
+
+test("a small last payment doesn't make the freed money small", () => {
+  const rows = [["2026-01-10", 900, 940], ["2026-02-10", 900, 40], ["2026-03-10", 40, 0]].map(([date, payment, balance]) => ({ date, payment, principal: payment, interest: 0, balance, annualRate: 0 }) as ImportedPaymentRow);
+  const p = runPayoffSimulation([table("a", rows), loan("b", 30000, 0, 600)], 0, "snowball");
+  expect(p.totalMonths).toBe(21);
+});
+
+test("the dearest loan is chosen by the rates ahead, and avalanche never costs more than snowball", () => {
+  const drops = table("a", bank(50000, 60, { rate: (k) => (k < 3 ? 6 : 1) }));
+  const other = loan("b", 49000, 5, 600);
+  const cheap = runPayoffSimulation([drops, other], 1500, "avalanche").totalInterest;
+  expect(cheap).toBe(4244); // before: 6,350
+  expect(cheap).toBeLessThanOrEqual(runPayoffSimulation([drops, other], 1500, "snowball").totalInterest);
+});
+
+test("more extra money never costs more, and the plan never spends more than there is", () => {
+  const ls = [table("a", bank(200000, 90, { rate: (k) => 3 + (k % 40) / 10 })), table("b", bank(80000, 30, { cpi: 3, fee: 25 })), loan("c", 22000, 9.8, 900)];
+  for (const way of ["snowball", "avalanche"] as const) {
+    let before = Infinity;
+    for (const extra of [0, 100, 500, 1500, 5000]) {
+      const p = runPayoffSimulation(ls, extra, way);
+      expect(p.totalPaid).toBeLessThanOrEqual(before);
+      before = p.totalPaid;
+    }
+  }
+});
+
+test("everything owed is in the debt, and a finished table loan is paid", () => {
+  expect(totalDebt([loan("a", 100, 0, 1), loan("b", 200, 0, 1, { status: "grace" }), loan("c", 300, 0, 1, { status: "paid" })])).toBe(300);
+  const over = table("a", bank(1000, 3, { from: "2025-01-10" }));
+  expect([over.status, over.currentBalance]).toEqual(["paid", 0]);
+});
+
+test("an old bank statement moves on to today", () => {
+  expect([["2026-01-31", "2026-02-01"], ["2026-01-15", "2026-02-10"], ["2026-01-15", "2026-02-15"], ["2026-01-31", "2026-02-28"], ["2025-07-31", "2026-01-31"]].map(([a, b]) => wholeMonths(a, b))).toEqual([0, 0, 1, 1, 6]);
+  expect(balanceAfter(12000, 0, 1000, 6)).toBe(6000);
+  expect(Math.round(balanceAfter(100000, 12, 500, 10))).toBe(105231); // the debt grows when the payment is too small
+  const l = loan("a", 12000, 0, 1000, { balanceDate: "2025-07-31" });
+  expect(movedOn(l)).toMatchObject({ currentBalance: 6000, balanceDate: "2026-01-31" });
+  // The days that are left over still count next time.
+  expect(movedOn({ ...l, balanceDate: "2025-12-10" })).toMatchObject({ currentBalance: 11000, balanceDate: "2026-01-10" });
+  expect(movedOn({ ...l, balanceDate: "2026-01-20" })).toBeNull();
+});
+
+test("changing the numbers of a loan with a bank table", () => {
+  const l = table("a", bank(120000, 60, { from: "2025-06-10" }));
+  const same = { currentBalance: l.currentBalance, annualInterestRate: l.annualInterestRate, monthlyPayment: l.monthlyPayment };
+  expect(withNumbers(l, same)).toBe(l);
+  const paid = withNumbers(l, { ...same, currentBalance: 50000 });
+  expect(paid).toMatchObject({ useSchedule: true, ownBalance: 50000, currentBalance: 50000 });
+  expect(runBaselineSimulation([paid]).totalMonths).toBeLessThan(runBaselineSimulation([l]).totalMonths);
+  // Two payments later it went down by the table's payment, at the table's rate.
+  const later = atToday(paid, "2026-03-20");
+  const two = [0, 1].reduce((b) => b * 1.005 - l.monthlyPayment, 50000);
+  expect(Math.abs(later.currentBalance - two)).toBeLessThan(1);
+  expect(withNumbers(l, { ...same, monthlyPayment: 9000 })).toMatchObject({ useSchedule: false, monthlyPayment: 9000 });
+});
+
+test("a loan of more than 50 years ends, and one that never does is not given an end", () => {
+  expect(calcRemainingMonths(loan("a", 100000, 6, 525))).toBeGreaterThan(600);
+  expect(calcRemainingMonths(loan("a", 100000, 6, 500))).toBe(NEVER);
+});
+
+test("one missing or moved row doesn't turn a monthly loan into one paid every two months", () => {
+  const rows = bank(40000, 36, { from: "2025-06-30" });
+  const other = loan("b", 90000, 5, 700);
+  const right = runPayoffSimulation([table("a", rows), other], 0, "snowball").totalMonths;
+  expect(runPayoffSimulation([table("a", rows.filter((_, i) => i !== 3)), other], 0, "snowball").totalMonths).toBe(right);
+  expect(runPayoffSimulation([table("a", rows.map((r, i) => (i === 10 ? { ...r, date: "2026-05-01" } : r))), other], 0, "snowball").totalMonths).toBe(right);
+});
+
+test("a loan paid every three months: its share of a month, and leaving the table", () => {
+  const l = table("a", bank(100000, 20, { step: 3 }));
+  expect(totalMonthlyPayment([l])).toBeCloseTo(l.monthlyPayment / 3, 2);
+  const faster = withNumbers(l, { currentBalance: l.currentBalance, annualInterestRate: 6.1, monthlyPayment: l.monthlyPayment });
+  expect(faster.monthlyPayment).toBeCloseTo(l.monthlyPayment / 3, 1);
+  expect(runBaselineSimulation([faster]).totalMonths).toBeGreaterThan(55);
+  // The whole loan at once is not a monthly payment either.
+  const end = atToday(table("b", bank(100000, 3, { end: "bullet" })), "2026-03-20");
+  vi.setSystemTime(new Date("2026-03-20T10:00:00+02:00"));
+  expect(end.monthlyPayment).toBe(100500);
+  expect(totalMonthlyPayment([end])).toBe(500);
+});
+
+test("a table that ends before the loan does goes on with its usual payment", () => {
+  const cut = bank(100000, 60, { from: "2025-02-10" }).slice(0, 24);
+  const l = table("a", cut);
+  const later = atToday(l, "2027-05-20"); // the last row is January 2027
+  expect(later.currentBalance).toBeCloseTo(balanceAfter(cut[23].balance!, 6, cut[22].payment!, 4), 1);
+});
+
+test("a loan has the same end everywhere, and gets no extra money before it starts", () => {
+  const typed = loan("typed", 12000, 0, 1000);
+  const soon = table("soon", bank(50000, 60, { from: "2026-01-31" }));
+  const due = table("due", bank(50000, 60, { from: "2026-02-01" }));
+  const later = table("later", bank(5000, 24, { from: "2026-09-10" }));
+  const all = [typed, soon, due, later];
+  const plan = runBaselineSimulation(all);
+  const start = planStart(all);
+  for (const l of all) expect(calcRemainingMonths(l, start)).toBe(plan.loanResults.find((r) => r.loanId === l.id)!.paidOffMonth);
+  const extra = runPayoffSimulation(all, 2000, "snowball");
+  const first = extra.monthlyActions.find((a) => a.actions.some((x) => x.loanId === "later" && x.payment > 0))!;
+  expect(first.date.slice(0, 7) >= "2026-08").toBe(true);
+  expect(atToday({ ...soon, status: "frozen" }, "2027-05-01").currentBalance).toBe(soon.currentBalance);
 });

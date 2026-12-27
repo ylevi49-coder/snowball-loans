@@ -19,6 +19,8 @@ try {
      returning id`,
     [randomUUID(), email, makeAdmin ? "admin" : "user", makeAdmin]
   );
+  // An older link that was not used stops working.
+  await client.query("delete from verifications where value = $1 and identifier like 'reset-password:%'", [rows[0].id]);
   const token = randomBytes(24).toString("base64url");
   await client.query(
     `insert into verifications (id, identifier, value, "expiresAt") values ($1, $2, $3, now() + interval '48 hours')`,

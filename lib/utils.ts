@@ -27,6 +27,30 @@ export function addMonths(dateStr: string, months: number): string {
   return new Date(Date.UTC(y, m - 1 + months, Math.min(d, lastDay))).toISOString().slice(0, 10);
 }
 
+export function monthsApart(a: string, b: string): number {
+  return (Number(b.slice(0, 4)) - Number(a.slice(0, 4))) * 12 + Number(b.slice(5, 7)) - Number(a.slice(5, 7));
+}
+
+/** How many monthly payments two dates are apart. A payment that moved over a weekend still counts as one month. */
+export function periodsApart(a: string, b: string): number {
+  const days = (Date.parse(b) - Date.parse(a)) / 86_400_000;
+  return Math.max(days < 10 ? 0 : 1, Math.round(days / 30.44));
+}
+
+/** Whole months that passed between two days. From the last day of a month to the last day of another is whole too. */
+export function wholeMonths(from: string, to: string): number {
+  let n = monthsApart(from, to);
+  while (n > 0 && addMonths(from, n) > to) n--;
+  return Math.max(0, n);
+}
+
+/** 2027-01-15 as 01/2027. A plan is by months, so it has no exact day. */
+export const monthOf = (d: string) => `${d.slice(5, 7)}/${d.slice(0, 4)}`;
+
+/** "הלוואה אחת" or "3 הלוואות". */
+export const count = (n: number, one: string, many: string) => (n === 1 ? one : `${n.toLocaleString("he-IL")} ${many}`);
+export const months = (n: number) => count(n, "חודש אחד", "חודשים");
+
 export function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }

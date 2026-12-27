@@ -18,7 +18,7 @@ export function ScheduleTable({ rows }: { rows: ImportedPaymentRow[] }) {
             const before = rows[i - 1]?.annualRate;
             const changed = before !== undefined && r.annualRate !== undefined && Math.abs(before - r.annualRate) >= 0.05;
             return (
-              <tr key={i} className={i <= current ? "text-slate-400" : "text-slate-700"} title={r.balance === undefined ? undefined : `יתרה ${formatCurrency(r.balance)}`}>
+              <tr key={i} className={i <= current ? "text-slate-500" : "text-slate-700"} title={r.balance === undefined ? undefined : `יתרה ${formatCurrency(r.balance)}`}>
                 <td className="px-3 py-1.5">{i + 1}</td>
                 <td className="px-3 py-1.5 whitespace-nowrap">{r.date?.split("-").reverse().join("/")}</td>
                 <td className="px-3 py-1.5">{money(r.payment)}</td>

@@ -1,15 +1,17 @@
 "use client";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Loan } from "@/types";
 import { Card } from "./ui/card";
 import { Button } from "./ui/button";
 import { Badge } from "./ui/badge";
+import { STATUS_LABELS } from "./ui/field";
 import { formatCurrency } from "@/lib/utils";
 import { NEVER, calcRemainingMonths } from "@/lib/loanEngine";
 import { Pencil, Trash2, ChevronUp, ChevronDown, Plus, Eye } from "lucide-react";
 
 interface LoanTableProps {
   loans: Loan[];
+  start: string;
   onEdit: (loan: Loan) => void;
   onDelete: (id: string) => void;
   onAdd: () => void;
@@ -18,13 +20,6 @@ interface LoanTableProps {
 
 type SortKey = "name" | "currentBalance" | "annualInterestRate" | "monthlyPayment";
 
-const STATUS_LABELS: Record<string, string> = {
-  active: "פעיל",
-  grace: "גרייס",
-  frozen: "קפוא",
-  paid: "שולם",
-};
-
 const STATUS_VARIANTS: Record<string, "success" | "warning" | "info" | "default"> = {
   active: "success",
   grace: "warning",
@@ -32,9 +27,11 @@ const STATUS_VARIANTS: Record<string, "success" | "warning" | "info" | "default"
   paid: "default",
 };
 
-export function LoanTable({ loans, onEdit, onDelete, onAdd, onDetail }: LoanTableProps) {
+export function LoanTable({ loans, start, onEdit, onDelete, onAdd, onDetail }: LoanTableProps) {
   const [sortKey, setSortKey] = useState<SortKey>("currentBalance");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
+
+  const left = useMemo(() => new Map(loans.map((l) => [l.id, calcRemainingMonths(l, start)])), [loans, start]);
 
   const toggleSort = (key: SortKey) => {
     if (sortKey === key) setSortDir((d) => (d === "asc" ? "desc" : "asc"));
@@ -54,18 +51,15 @@ export function LoanTable({ loans, onEdit, onDelete, onAdd, onDetail }: LoanTabl
     ) : null;
 
   const th = (label: string, key: SortKey) => (
-    <th
-      className="px-3 py-2 text-right text-xs font-semibold text-slate-600 cursor-pointer hover:text-blue-600 select-none whitespace-nowrap"
-      onClick={() => toggleSort(key)}
-    >
-      <span className="inline-flex items-center gap-1">{label}<SortIcon k={key} /></span>
+    <th className="px-3 py-2 text-right text-xs font-semibold text-slate-600 whitespace-nowrap" aria-sort={sortKey === key ? (sortDir === "asc" ? "ascending" : "descending") : undefined}>
+      <button onClick={() => toggleSort(key)} className="inline-flex items-center gap-1 hover:text-blue-600">{label}<SortIcon k={key} /></button>
     </th>
   );
 
   if (loans.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center h-48 bg-slate-50 rounded-2xl border-2 border-dashed border-slate-200 gap-3">
-        <p className="text-slate-400">אין הלוואות — הוסף הלוואה ראשונה</p>
+        <p className="text-slate-500">אין הלוואות — הוסף הלוואה ראשונה</p>
         <Button onClick={onAdd}><Plus size={14} /> הוסף הלוואה</Button>
       </div>
     );
@@ -85,14 +79,14 @@ export function LoanTable({ loans, onEdit, onDelete, onAdd, onDetail }: LoanTabl
                 {th("יתרה (₪)", "currentBalance")}
                 {th("ריבית %", "annualInterestRate")}
                 {th("תשלום חודשי", "monthlyPayment")}
-                <th className="px-3 py-2 text-right text-xs font-semibold text-slate-600">חודשים</th>
+                <th className="px-3 py-2 text-right text-xs font-semibold text-slate-600 whitespace-nowrap">חודשים לסיום</th>
                 <th className="px-3 py-2 text-right text-xs font-semibold text-slate-600">סטטוס</th>
                 <th className="px-3 py-2 w-28"></th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {sorted.map((loan) => {
-                const months = calcRemainingMonths(loan);
+                const months = left.get(loan.id) ?? NEVER;
                 return (
                   <tr
                     key={loan.id}
@@ -100,7 +94,7 @@ export function LoanTable({ loans, onEdit, onDelete, onAdd, onDetail }: LoanTabl
                     onClick={() => onDetail(loan)}
                   >
                     <td className="px-3 py-3 font-medium text-slate-800">
-                      <span className="hover:text-blue-700 transition-colors">{loan.name}</span>
+                      <button className="text-right hover:text-blue-700 transition-colors">{loan.name}</button>
                     </td>
                     <td className="px-3 py-3 text-slate-700 font-semibold">{formatCurrency(loan.currentBalance)}</td>
                     <td className="px-3 py-3">
@@ -109,7 +103,7 @@ export function LoanTable({ loans, onEdit, onDelete, onAdd, onDetail }: LoanTabl
                       </span>
                     </td>
                     <td className="px-3 py-3 text-slate-600">{formatCurrency(loan.monthlyPayment)}</td>
-                    <td className="px-3 py-3 text-slate-500">{months < NEVER ? months : "∞"}</td>
+                    <td className="px-3 py-3 text-slate-500">{loan.status === "paid" || loan.currentBalance <= 0 ? "" : months < NEVER ? months : "לא נגמרת"}</td>
                     <td className="px-3 py-3">
                       <Badge variant={STATUS_VARIANTS[loan.status] || "default"}>
                         {STATUS_LABELS[loan.status] || loan.status}
@@ -120,23 +114,26 @@ export function LoanTable({ loans, onEdit, onDelete, onAdd, onDetail }: LoanTabl
                         <button
                           onClick={() => onDetail(loan)}
                           title="לוח סילוקין"
-                          className="p-1.5 rounded-lg hover:bg-blue-50 text-slate-400 hover:text-blue-600 transition-colors"
+                          aria-label={`לוח סילוקין של ${loan.name}`}
+                          className="p-2.5 rounded-lg hover:bg-blue-50 text-slate-500 hover:text-blue-600 transition-colors"
                         >
-                          <Eye size={14} />
+                          <Eye size={16} />
                         </button>
                         <button
                           onClick={() => onEdit(loan)}
                           title="עריכה מהירה"
-                          className="p-1.5 rounded-lg hover:bg-blue-50 text-slate-400 hover:text-blue-600 transition-colors"
+                          aria-label={`עריכה של ${loan.name}`}
+                          className="p-2.5 rounded-lg hover:bg-blue-50 text-slate-500 hover:text-blue-600 transition-colors"
                         >
-                          <Pencil size={14} />
+                          <Pencil size={16} />
                         </button>
                         <button
-                          onClick={() => { if (window.confirm(`למחוק את "${loan.name}"?`)) onDelete(loan.id); }}
+                          onClick={() => { if (window.confirm(`למחוק את "${loan.name}"? אי אפשר לבטל את זה.`)) onDelete(loan.id); }}
                           title="מחיקה"
-                          className="p-1.5 rounded-lg hover:bg-red-50 text-slate-400 hover:text-red-600 transition-colors"
+                          aria-label={`מחיקה של ${loan.name}`}
+                          className="p-2.5 mr-2 rounded-lg hover:bg-red-50 text-slate-500 hover:text-red-600 transition-colors"
                         >
-                          <Trash2 size={14} />
+                          <Trash2 size={16} />
                         </button>
                       </div>
                     </td>

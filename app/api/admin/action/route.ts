@@ -3,9 +3,9 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { fail, guarded, readJson } from "@/lib/api";
 import { db } from "@/lib/db";
-import { createPasswordLink } from "@/lib/passwordLink";
+import { createPasswordLink, dropPasswordLinks } from "@/lib/passwordLink";
 import { parseLoans } from "@/lib/schemas";
-import { saveLoans } from "@/lib/loansRepo";
+import { CHANGED_ELSEWHERE, saveLoans } from "@/lib/loansRepo";
 
 const userId = z.string().min(1).max(100);
 const email = z.email().max(200).transform((e) => e.toLowerCase());
@@ -17,7 +17,7 @@ const bodySchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("clear_loans"), userId }),
   z.object({ action: z.literal("delete_user"), userId }),
   z.object({ action: z.literal("update_email"), userId, email }),
-  z.object({ action: z.literal("update_loans"), userId, loans: z.unknown() }),
+  z.object({ action: z.literal("update_loans"), userId, loans: z.unknown(), version: z.string().max(30).optional() }),
 ]);
 
 const isDuplicate = (err: unknown) => (err as { code?: string }).code === "23505";
@@ -52,6 +52,7 @@ export const POST = guarded(
       case "ban_user":
         await db().query("update users set banned = true where id = $1", [body.userId]);
         await db().query(`delete from sessions where "userId" = $1`, [body.userId]);
+        await dropPasswordLinks(body.userId);
         return ok("המשתמש נחסם");
       case "unban_user":
         await db().query("update users set banned = false where id = $1", [body.userId]);
@@ -69,12 +70,14 @@ export const POST = guarded(
           if (isDuplicate(err)) return fail("כבר יש משתמש עם האימייל הזה", 409);
           throw err;
         }
-        return ok("האימייל עודכן");
+        await dropPasswordLinks(body.userId);
+        return ok("האימייל עודכן. קישורים קודמים לבחירת סיסמה כבר לא עובדים");
       case "update_loans": {
         const loans = parseLoans(body.loans);
         if (!loans) return fail("נתוני ההלוואות לא תקינים ולא נשמרו", 400);
-        await saveLoans(body.userId, loans);
-        return ok("ההלוואות עודכנו");
+        const version = await saveLoans(body.userId, loans, body.version);
+        if (version === null) return fail(CHANGED_ELSEWHERE, 409);
+        return ok("ההלוואות עודכנו", { version });
       }
     }
   },

@@ -1,9 +1,12 @@
 "use client";
-import { useState, useEffect } from "react";
-import { Loan, LoanStatus } from "@/types";
+import { useEffect, useState } from "react";
+import type { Loan, LoanStatus } from "@/types";
+import { withNumbers } from "@/lib/editLoan";
+import { loanProblem } from "@/lib/schemas";
+import { today } from "@/lib/utils";
 import { Modal } from "./ui/modal";
 import { Button } from "./ui/button";
-import { today } from "@/lib/utils";
+import { Field, numberInput, statusOptions } from "./ui/field";
 
 interface LoanFormProps {
   open: boolean;
@@ -12,109 +15,69 @@ interface LoanFormProps {
   loan?: Loan | null;
 }
 
-const DEFAULT: Partial<Loan> = {
-  name: "",
-  originalAmount: 0,
-  currentBalance: 0,
-  annualInterestRate: 0,
-  monthlyPayment: 0,
-  status: "active",
-  notes: "",
-};
+const EMPTY = { name: "", originalAmount: "", currentBalance: "", annualInterestRate: "", monthlyPayment: "", status: "active" as LoanStatus, notes: "" };
+type Form = typeof EMPTY;
+const formOf = (l: Loan): Form => ({
+  name: l.name, originalAmount: String(l.originalAmount), currentBalance: String(l.currentBalance), annualInterestRate: String(l.annualInterestRate),
+  monthlyPayment: String(l.monthlyPayment), status: l.status, notes: l.notes ?? "",
+});
 
 export function LoanForm({ open, onClose, onSave, loan }: LoanFormProps) {
-  const [form, setForm] = useState<Partial<Loan>>(DEFAULT);
+  const [form, setForm] = useState<Form>(EMPTY);
+  const [problem, setProblem] = useState("");
+  const start = loan ? formOf(loan) : EMPTY;
 
   useEffect(() => {
-    setForm(loan ?? DEFAULT);
+    setForm(loan ? formOf(loan) : EMPTY);
+    setProblem("");
   }, [loan, open]);
 
-  const set = (field: keyof Loan, value: string | number) =>
-    setForm((f) => ({ ...f, [field]: value }));
+  const set = (field: keyof Form, value: string) => setForm((f) => ({ ...f, [field]: value }));
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const now = loan?.id ?? crypto.randomUUID();
-    onSave({
-      ...loan, // keeps the imported table and the rate details
-      id: now,
-      name: form.name || "הלוואה חדשה",
-      originalAmount: Number(form.originalAmount) || Number(form.currentBalance) || 0,
-      currentBalance: Number(form.currentBalance) || 0,
-      annualInterestRate: Number(form.annualInterestRate) || 0,
-      monthlyPayment: Number(form.monthlyPayment) || 0,
-      // Numbers changed by hand replace the bank's table in the calculation.
-      ...(loan?.useSchedule && (["currentBalance", "annualInterestRate", "monthlyPayment"] as const).some((k) => (Number(form[k]) || 0) !== loan[k]) ? { useSchedule: false } : {}),
-      status: (form.status as LoanStatus) || "active",
-      priority: loan?.priority ?? 99,
-      startDate: loan?.startDate || today(),
-      notes: form.notes || "",
-    });
+    const numbers = { currentBalance: Number(form.currentBalance), annualInterestRate: Number(form.annualInterestRate), monthlyPayment: Number(form.monthlyPayment) };
+    const base: Loan = loan ?? { id: crypto.randomUUID(), name: "", originalAmount: 0, ...numbers, status: "active", priority: 99, startDate: today(), balanceDate: today() };
+    const next: Loan = {
+      ...withNumbers(base, numbers),
+      name: form.name.trim() || "הלוואה חדשה",
+      originalAmount: Number(form.originalAmount) || numbers.currentBalance,
+      status: form.status,
+      notes: form.notes,
+    };
+    const wrong = loanProblem(next);
+    if (wrong) { setProblem(wrong); return; }
+    onSave(next);
     onClose();
   };
 
-  const field = (
-    label: string,
-    key: keyof Loan,
-    type: "text" | "number" = "number",
-    placeholder = ""
-  ) => (
-    <div>
-      <label htmlFor={`loan-${key}`} className="block text-sm font-medium text-slate-700 mb-1">{label}</label>
-      <input
-        id={`loan-${key}`}
-        type={type}
-        {...(type === "number" ? { min: 0, step: "any", inputMode: "decimal" as const } : { maxLength: 200 })}
-        value={(form[key] as string | number) ?? ""}
-        onChange={(e) => set(key, e.target.value)}
-        placeholder={placeholder}
-        className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-400"
-      />
-    </div>
+  const number = (label: string, key: "originalAmount" | "currentBalance" | "annualInterestRate" | "monthlyPayment", help?: string, required = true) => (
+    <Field label={label} help={help}>
+      {(p) => <input {...p} {...numberInput} max={key === "annualInterestRate" ? 100 : undefined} required={required} value={form[key]} onChange={(e) => set(key, e.target.value)} />}
+    </Field>
   );
 
   return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      title={loan ? "עריכת הלוואה" : "הוספת הלוואה"}
-    >
-      <form onSubmit={handleSubmit} className="p-6 space-y-4">
-        {field("שם ההלוואה", "name", "text", "למשל: משכנתא, הלוואת רכב")}
-        {field("סכום מקורי (₪)", "originalAmount", "number", "0")}
-        {field("יתרה נוכחית (₪)", "currentBalance", "number", "0")}
-        {field("ריבית שנתית (%)", "annualInterestRate", "number", "0")}
-        {field("תשלום חודשי (₪)", "monthlyPayment", "number", "0")}
-
-        <div>
-          <label className="block text-sm font-medium text-slate-700 mb-1">סטטוס</label>
-          <select
-            value={form.status || "active"}
-            onChange={(e) => set("status", e.target.value)}
-            className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-400"
-          >
-            <option value="active">פעיל</option>
-            <option value="grace">גרייס</option>
-            <option value="frozen">קפוא</option>
-            <option value="paid">שולם</option>
-          </select>
-        </div>
-
-        <div>
-          <label className="block text-sm font-medium text-slate-700 mb-1">הערות</label>
-          <textarea
-            value={form.notes || ""}
-            onChange={(e) => set("notes", e.target.value)}
-            rows={2}
-            className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-400"
-          />
-        </div>
-
+    <Modal open={open} onClose={onClose} title={loan ? "עריכת הלוואה" : "הוספת הלוואה"} unsaved={JSON.stringify(form) !== JSON.stringify(start)}>
+      <form onSubmit={handleSubmit} className="p-4 sm:p-6 space-y-4">
+        <Field label="שם ההלוואה">
+          {(p) => <input {...p} type="text" maxLength={200} value={form.name} placeholder="למשל: משכנתא, הלוואת רכב" onChange={(e) => set("name", e.target.value)} />}
+        </Field>
+        {number("יתרה נוכחית (₪)", "currentBalance", loan?.useSchedule ? "אחרי תשלום נוסף מקלידים כאן את היתרה החדשה, והחישוב ממשיך לפי הטבלה של הבנק." : undefined)}
+        {number("ריבית שנתית (%)", "annualInterestRate", "הריבית הנומינלית הכוללת. בפריים: ריבית הפריים ועוד המרווח.")}
+        {number("תשלום חודשי (₪)", "monthlyPayment")}
+        {number("סכום מקורי (₪)", "originalAmount", "לא חובה.", false)}
+        {loan?.useSchedule && <p className="text-xs text-slate-600">שינוי של הריבית או של התשלום יעצור את החישוב לפי הטבלה של הבנק.</p>}
+        <Field label="סטטוס" help={form.status === "grace" || form.status === "frozen" ? "ההלוואה נספרת בחוב הכולל, אבל לא נכנסת לתוכנית עד שתחזור להיות פעילה." : undefined}>
+          {(p) => <select {...p} value={form.status} onChange={(e) => set("status", e.target.value)}>{statusOptions}</select>}
+        </Field>
+        <Field label="הערות">
+          {(p) => <textarea {...p} rows={2} maxLength={2000} value={form.notes} onChange={(e) => set("notes", e.target.value)} />}
+        </Field>
+        {problem && <p role="alert" className="text-sm text-red-700">{problem}</p>}
         <div className="flex justify-end gap-3 pt-2">
           <Button type="button" variant="secondary" onClick={onClose}>ביטול</Button>
-          <Button type="submit" variant="success">
-            {loan ? "שמור שינויים" : "הוסף הלוואה"}
-          </Button>
+          <Button type="submit" variant="success">{loan ? "שמור שינויים" : "הוסף הלוואה"}</Button>
         </div>
       </form>
     </Modal>

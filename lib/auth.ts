@@ -34,6 +34,10 @@ function build() {
       minPasswordLength: 12,
       maxPasswordLength: 128,
       revokeSessionsOnPasswordReset: true,
+      // A second link that was made for the same person must not change the password again.
+      onPasswordReset: async ({ user }) => {
+        await db().query("delete from verifications where value = $1 and identifier like 'reset-password:%'", [user.id]);
+      },
     },
     rateLimit: {
       enabled: true,

@@ -34,12 +34,40 @@ const loan = z.object({
     .max(1200)
     .optional(),
   useSchedule: z.boolean().optional(),
+  balanceDate: z.string().max(30).optional(),
+  ownBalance: money.optional(),
 });
 
+export const MAX_LOANS = 200;
 const loansSchema = z
   .array(loan)
-  .max(200)
+  .max(MAX_LOANS)
   .refine((ls) => new Set(ls.map((l) => l.id)).size === ls.length, "duplicate ids");
+
+const FIELDS: Record<string, string> = {
+  name: "השם ארוך מדי (עד 200 תווים)",
+  notes: "ההערות ארוכות מדי (עד 2,000 תווים)",
+  originalAmount: "הסכום המקורי צריך להיות מספר חיובי, עד 10 מיליארד",
+  currentBalance: "היתרה צריכה להיות מספר חיובי, עד 10 מיליארד",
+  annualInterestRate: "הריבית צריכה להיות בין 0 ל-100 אחוז",
+  monthlyPayment: "התשלום החודשי צריך להיות מספר חיובי, עד 10 מיליארד",
+};
+
+/** What is wrong with one loan, in words for the person. null when it can be saved. */
+export function loanProblem(value: Loan): string | null {
+  const r = loan.safeParse(value);
+  return r.success ? null : FIELDS[String(r.error.issues[0].path[0])] ?? "אחד הנתונים לא תקין";
+}
+
+/** The first loan in a list that can't be saved, with its name. */
+export function listProblem(loans: Loan[]): string | null {
+  if (loans.length > MAX_LOANS) return `אפשר לשמור עד ${MAX_LOANS} הלוואות, ויש כאן ${loans.length}`;
+  for (const l of loans) {
+    const p = loanProblem(l);
+    if (p) return `${String(l?.name ?? "הלוואה בלי שם").slice(0, 60)}: ${p}`;
+  }
+  return null;
+}
 
 /** Returns clean loans, or null when the data is not a valid list of loans. */
 export function parseLoans(value: unknown): Loan[] | null {

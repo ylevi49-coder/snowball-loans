@@ -1,12 +1,16 @@
 "use client";
 import { ArrowRight, Shield } from "lucide-react";
+import { useRef } from "react";
 import type { Loan } from "@/types";
 import { sendJson } from "@/lib/clientApi";
+import { KeepSignedIn } from "./KeepSignedIn";
 import { LoanWorkspace } from "./LoanWorkspace";
 
-export function AdminUserWorkspace({ userId, email, initialLoans }: { userId: string; email: string; initialLoans: Loan[] }) {
+export function AdminUserWorkspace({ userId, email, initialLoans, version }: { userId: string; email: string; initialLoans: Loan[]; version: string }) {
+  const saved = useRef(version);
   return (
     <>
+      <KeepSignedIn />
       <div className="bg-purple-600 text-white text-xs px-4 py-1.5 flex flex-wrap items-center gap-2 justify-center">
         <Shield size={12} />
         <span>מצב ניהול: החשבון של <strong dir="ltr">{email}</strong></span>
@@ -18,7 +22,8 @@ export function AdminUserWorkspace({ userId, email, initialLoans }: { userId: st
         initialLoans={initialLoans}
         subtitle={email}
         exportName={`הלוואות-${email}`}
-        save={async (loans) => { await sendJson("/api/admin/action", "POST", { action: "update_loans", userId, loans }); }}
+        memoryKey={`snowball:plan:${userId}`}
+        save={async (loans) => { saved.current = String((await sendJson("/api/admin/action", "POST", { action: "update_loans", userId, loans, version: saved.current })).version); }}
       />
     </>
   );

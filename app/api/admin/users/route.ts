@@ -22,7 +22,7 @@ export const GET = guarded(
         isAdmin: r.role === "admin",
         hasPassword: r.has_password,
         loanCount: loans.length,
-        totalDebt: loans.filter((l) => l.status === "active").reduce((s, l) => s + l.currentBalance, 0),
+        totalDebt: loans.filter((l) => l.status !== "paid").reduce((s, l) => s + l.currentBalance, 0),
         // The imported payment tables are long and the list doesn't show them.
         loans: loans.map(({ importedSchedule: _, ...l }) => l),
         updatedAt: r.updated_at,

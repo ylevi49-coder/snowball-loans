@@ -1,362 +1,159 @@
 "use client";
-import { useState, useMemo, useEffect } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { Loan, LoanStatus } from "@/types";
+import { withNumbers } from "@/lib/editLoan";
+import { loanProblem } from "@/lib/schemas";
+import { scheduleOf } from "@/lib/schedule";
+import { runBaselineSimulation } from "@/lib/snowballEngine";
+import { count, formatCurrency, formatDate, monthOf, months, today, wholeMonths } from "@/lib/utils";
 import { Modal } from "./ui/modal";
 import { Button } from "./ui/button";
-import { calcMonthlyInterest } from "@/lib/loanEngine";
-import { rowOfDay } from "@/lib/schedule";
+import { Field, numberInput, statusOptions } from "./ui/field";
 import { ScheduleTable } from "./ScheduleTable";
-import { formatCurrency, addMonths, today, formatDate } from "@/lib/utils";
-import { Calendar, TrendingDown, Wallet, Sigma, AlertTriangle, RefreshCw } from "lucide-react";
-
-/* ── helpers ─────────────────────────────────────────────────── */
-
-interface AmortRow {
-  month: number;
-  date: string;
-  payment: number;
-  principal: number;
-  interest: number;
-  balance: number;
-}
-
-function monthsBetween(from: string, to: string): number {
-  const [ay, am] = from.split("-").map(Number);
-  const [by, bm] = to.split("-").map(Number);
-  return ay && by ? Math.max(0, (by - ay) * 12 + (bm - am)) : 0;
-}
-
-function advanceBalance(startBalance: number, rate: number, payment: number, months: number): number {
-  if (months <= 0) return startBalance;
-  let b = startBalance;
-  for (let i = 0; i < months; i++) {
-    const interest = calcMonthlyInterest(b, rate);
-    const actualPayment = Math.min(payment, b + interest);
-    b = Math.max(0, b - Math.max(0, actualPayment - interest));
-    if (b < 0.01) break;
-  }
-  return b;
-}
-
-function buildAmortization(balance: number, rate: number, payment: number, startDate: string): AmortRow[] {
-  if (balance <= 0 || payment <= 0) return [];
-  const rows: AmortRow[] = [];
-  let b = balance;
-
-  for (let month = 1; month <= 600; month++) {
-    const interest = calcMonthlyInterest(b, rate);
-    if (month > 1 && payment <= interest) break;
-    const actualPayment = Math.min(payment, b + interest);
-    const principal = Math.max(0, actualPayment - interest);
-    const newBalance = Math.max(0, b - principal);
-    rows.push({ month, date: addMonths(startDate, month - 1), payment: actualPayment, principal, interest, balance: newBalance });
-    b = newBalance;
-    if (b < 0.01) break;
-  }
-  return rows;
-}
-
-/* ── component ───────────────────────────────────────────────── */
+import { AlertTriangle, Calendar, RefreshCw, Sigma, TrendingDown, Wallet } from "lucide-react";
 
 interface LoanDetailProps {
   open: boolean;
+  /** The first month of the plan. */
+  start: string;
   loan: Loan | null;
   onSave: (loan: Loan) => void;
   onClose: () => void;
 }
 
-export function LoanDetail({ open, loan, onSave, onClose }: LoanDetailProps) {
+/** An empty field is a missing number and not 0. */
+const typed = (s: string) => (s.trim() === "" ? NaN : Number(s));
+const money = (n: number) => Math.round(n).toLocaleString("he-IL");
+
+export function LoanDetail({ open, start, loan, onSave, onClose }: LoanDetailProps) {
   const [name, setName] = useState("");
   const [originalAmount, setOriginalAmount] = useState("");
-  const [dataDate, setDataDate] = useState(today());   // date of bank statement
-  const [balanceAtDate, setBalanceAtDate] = useState("");  // balance on that date
-  const [annualInterestRate, setAnnualInterestRate] = useState("");
-  const [monthlyPayment, setMonthlyPayment] = useState("");
+  const [dataDate, setDataDate] = useState(today()); // the date of the bank statement
+  const [balance, setBalance] = useState(""); // the balance on that date
+  const [rate, setRate] = useState("");
+  const [payment, setPayment] = useState("");
   const [status, setStatus] = useState<LoanStatus>("active");
   const [notes, setNotes] = useState("");
+  const [problem, setProblem] = useState("");
 
   useEffect(() => {
     if (!loan || !open) return;
     setName(loan.name);
     setOriginalAmount(String(loan.originalAmount || ""));
-    setDataDate(today());           // default to today — user changes this if they have old bank data
-    setBalanceAtDate(String(loan.currentBalance));
-    setAnnualInterestRate(String(loan.annualInterestRate));
-    setMonthlyPayment(String(loan.monthlyPayment));
-    setStatus(loan.status as LoanStatus);
-    setNotes(loan.notes || "");
+    setDataDate(today());
+    setBalance(String(loan.currentBalance));
+    setRate(String(loan.annualInterestRate));
+    setPayment(String(loan.monthlyPayment));
+    setStatus(loan.status);
+    setNotes(loan.notes ?? "");
+    setProblem("");
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loan?.id, open]); // reset only when a different loan opens — NOT on every parent re-render
+  }, [loan?.id, open]); // only when another loan opens, not on every render of the screen behind
 
-  const rate = parseFloat(annualInterestRate) || 0;
-  const payment = parseFloat(monthlyPayment) || 0;
-  const enteredBalance = parseFloat(balanceAtDate) || 0;
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(dataDate) && dataDate <= today() ? dataDate : today();
 
-  // How many months elapsed between the data date and today
-  const elapsed = useMemo(() => monthsBetween(dataDate, today()), [dataDate]);
-  const isHistoricDate = elapsed > 0;
+  /** The loan as it would be saved, with its balance moved on to today. */
+  const edited = useMemo<Loan | null>(() => loan && {
+    ...withNumbers(loan, { currentBalance: typed(balance), annualInterestRate: typed(rate), monthlyPayment: typed(payment) }, day),
+    name: name.trim() || "הלוואה",
+    originalAmount: Number(originalAmount) || typed(balance),
+    notes,
+  }, [loan, balance, rate, payment, day, name, originalAmount, notes]);
 
-  // Current balance as of today (may differ from entered balance if date is in the past)
-  const currentBalance = useMemo(
-    () => isHistoricDate ? advanceBalance(enteredBalance, rate, payment, elapsed) : enteredBalance,
-    [enteredBalance, rate, payment, elapsed, isHistoricDate]
-  );
+  const valid = edited !== null && loanProblem(edited) === null;
+  const plan = useMemo(() => (valid ? runBaselineSimulation([{ ...edited!, status: "active" }], start) : null), [valid, edited, start]);
 
-  // The bank's table holds as long as the numbers weren't changed by hand.
-  const bankRows = loan?.importedSchedule;
-  const edited = loan !== null && (enteredBalance !== loan.currentBalance || rate !== loan.annualInterestRate || payment !== loan.monthlyPayment || isHistoricDate);
-  const followsBank = Boolean(bankRows && loan?.useSchedule && !edited);
+  if (!loan || !edited) return null;
 
-  // Amortization from today's balance
-  const schedule = useMemo<AmortRow[]>(() => {
-    if (followsBank && bankRows) {
-      return bankRows.slice(rowOfDay(bankRows, today()) + 1).map((r, i) => ({
-        month: i + 1, date: r.date ?? "", payment: r.payment ?? 0, principal: r.principal ?? 0, interest: r.interest ?? 0, balance: r.balance ?? 0,
-      }));
-    }
-    return buildAmortization(currentBalance, rate, payment, today());
-  }, [followsBank, bankRows, currentBalance, rate, payment]);
+  const rows = plan?.loanResults[0]?.monthlyRows ?? [];
+  const ends = plan !== null && plan.unpaidLoans.length === 0;
+  const bankRows = loan.importedSchedule;
+  const followsBank = scheduleOf(edited) !== null;
+  const asBank = followsBank && edited.ownBalance === undefined;
+  const elapsed = wholeMonths(day, today());
+  const monthlyInterest = (edited.currentBalance * edited.annualInterestRate) / 1200;
+  const hasOther = plan !== null && Math.abs(plan.totalOther) > Math.max(20, plan.totalPaid / 1000);
+  // A finished loan becomes "paid" by itself, unless the person chose another status.
+  const finalStatus = status === loan.status ? (edited.status === "paid" ? "paid" : status) : status;
+  const changed = JSON.stringify({ ...edited, status: finalStatus }) !== JSON.stringify({ ...loan, name: loan.name.trim() || "הלוואה", originalAmount: loan.originalAmount || loan.currentBalance, notes: loan.notes ?? "" });
 
-  const totalMonths = schedule.length;
-  const totalInterest = schedule.reduce((s, r) => s + r.interest, 0);
-  const totalPaid = schedule.reduce((s, r) => s + r.payment, 0);
-  const payoffDate = totalMonths > 0 ? schedule[schedule.length - 1].date : "—";
-  const monthlyInterest = calcMonthlyInterest(currentBalance, rate);
-  const diverges = !followsBank && payment > 0 && payment <= monthlyInterest;
-
-  const handleSave = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (!loan) return;
-    onSave({
-      ...loan,
-      id: loan.id || crypto.randomUUID(),
-      name: name.trim() || "הלוואה",
-      originalAmount: parseFloat(originalAmount) || enteredBalance,
-      currentBalance: Math.round(currentBalance * 100) / 100,
-      annualInterestRate: rate,
-      monthlyPayment: payment,
-      ...(bankRows && edited ? { useSchedule: false } : {}),
-      status,
-      notes,
-    });
+  const handleSave = () => {
+    const next = { ...edited, status: finalStatus };
+    const wrong = loanProblem(next);
+    if (wrong) { setProblem(wrong); return; }
+    onSave(next);
     onClose();
   };
 
-  if (!loan) return null;
-
-  const inp = "w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent hover:border-blue-400 transition-colors";
-  const lbl = "block text-xs font-semibold text-slate-500 mb-1";
+  const cards = [
+    { icon: <Calendar size={14} className="text-blue-600" />, label: "זמן לסיום", value: months(plan?.totalMonths ?? 0), sub: plan ? formatDate(plan.payoffDate) : "" },
+    { icon: <TrendingDown size={14} className="text-amber-600" />, label: "ריבית עד הסוף", value: formatCurrency(plan?.totalInterest ?? 0), sub: hasOther ? `ועוד ${formatCurrency(plan!.totalOther)} הצמדה ועמלות` : "מהיום" },
+    { icon: <Wallet size={14} className="text-emerald-700" />, label: "ריבית בתשלום הבא", value: formatCurrency(rows[0]?.interest ?? 0), sub: `קרן: ${formatCurrency(rows[0]?.principal ?? 0)}` },
+    { icon: <Sigma size={14} className="text-violet-600" />, label: "סך התשלומים שנשארו", value: formatCurrency(plan?.totalPaid ?? 0), sub: "מהיום ועד הסוף" },
+  ];
 
   return (
-    <Modal open={open} onClose={onClose} title={`פרטי הלוואה — ${name || loan.name}`} size="full">
-      {/* stop clicks inside the modal from bubbling to any parent handlers */}
-      <div className="p-5 space-y-5" onClick={e => e.stopPropagation()}>
-
-        {/* ── Row 1: name + amounts + rate + payment ── */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
-          <div className="lg:col-span-2">
-            <label className={lbl}>שם ההלוואה</label>
-            <input
-              type="text"
-              value={name}
-              onChange={e => setName(e.target.value)}
-              className={inp}
-              placeholder="למשל: משכנתא"
-            />
-          </div>
-          <div>
-            <label className={lbl}>סכום מקורי (₪)</label>
-            <input
-              type="number" min="0"
-              value={originalAmount}
-              onChange={e => setOriginalAmount(e.target.value)}
-              className={inp}
-            />
-          </div>
-          <div>
-            <label className={lbl}>ריבית שנתית (%)</label>
-            <input
-              type="number" min="0" step="0.01"
-              value={annualInterestRate}
-              onChange={e => setAnnualInterestRate(e.target.value)}
-              className={inp}
-            />
-          </div>
-          <div>
-            <label className={lbl}>תשלום חודשי (₪)</label>
-            <input
-              type="number" min="0"
-              value={monthlyPayment}
-              onChange={e => setMonthlyPayment(e.target.value)}
-              className={inp}
-            />
-          </div>
+    <Modal open={open} onClose={onClose} title={`פרטי הלוואה: ${name || loan.name}`} size="full" unsaved={changed}>
+      <div className="p-4 sm:p-5 space-y-5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <Field label="שם ההלוואה">{(p) => <input {...p} type="text" maxLength={200} value={name} onChange={(e) => setName(e.target.value)} />}</Field>
+          <Field label="ריבית שנתית (%)">{(p) => <input {...p} {...numberInput} max={100} value={rate} onChange={(e) => setRate(e.target.value)} />}</Field>
+          <Field label="תשלום חודשי (₪)">{(p) => <input {...p} {...numberInput} value={payment} onChange={(e) => setPayment(e.target.value)} />}</Field>
+          <Field label="סכום מקורי (₪)">{(p) => <input {...p} {...numberInput} value={originalAmount} onChange={(e) => setOriginalAmount(e.target.value)} />}</Field>
+          <Field label="יתרה (₪)">{(p) => <input {...p} {...numberInput} value={balance} onChange={(e) => setBalance(e.target.value)} />}</Field>
+          <Field label="היתרה נכונה לתאריך" help="אם הנתון מהבנק ישן, מקלידים את התאריך שלו.">{(p) => <input {...p} type="date" max={today()} value={dataDate} onChange={(e) => setDataDate(e.target.value)} />}</Field>
+          <Field label="סטטוס">{(p) => <select {...p} value={status} onChange={(e) => setStatus(e.target.value as LoanStatus)}>{statusOptions}</select>}</Field>
+          <Field label="הערות">{(p) => <input {...p} type="text" maxLength={2000} value={notes} onChange={(e) => setNotes(e.target.value)} />}</Field>
         </div>
 
-        {/* ── Row 2: date of data + balance at that date + status + notes ── */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-          <div>
-            <label className={lbl}>
-              תאריך הנתונים{" "}
-              <span className="text-slate-400 font-normal">(מהבנק)</span>
-            </label>
-            <input
-              type="date"
-              value={dataDate}
-              max={today()}
-              onChange={e => setDataDate(e.target.value)}
-              className={inp}
-            />
-          </div>
-          <div>
-            <label className={lbl}>
-              יתרה בתאריך הנתונים (₪)
-            </label>
-            <input
-              type="number" min="0"
-              value={balanceAtDate}
-              onChange={e => setBalanceAtDate(e.target.value)}
-              className={inp}
-            />
-          </div>
-          <div>
-            <label className={lbl}>סטטוס</label>
-            <select
-              value={status}
-              onChange={e => setStatus(e.target.value as LoanStatus)}
-              className={inp}
-            >
-              <option value="active">פעיל</option>
-              <option value="grace">גרייס</option>
-              <option value="frozen">קפוא</option>
-              <option value="paid">שולם</option>
-            </select>
-          </div>
-          <div>
-            <label className={lbl}>הערות</label>
-            <input
-              type="text"
-              value={notes}
-              onChange={e => setNotes(e.target.value)}
-              className={inp}
-              placeholder="הערות נוספות"
-            />
-          </div>
-        </div>
-
-        {/* ── Historic date banner ── */}
-        {isHistoricDate && (
-          <div className="flex flex-wrap items-center gap-3 p-3 bg-blue-50 border border-blue-200 rounded-xl text-sm">
-            <RefreshCw size={15} className="text-blue-600 shrink-0" />
-            <span className="text-blue-800">
-              הנתונים מתאריך <strong>{formatDate(dataDate)}</strong> — לפני {elapsed} חודשים.
-            </span>
-            <span className="text-blue-700">
-              יתרה מחושבת נכון להיום:{" "}
-              <strong className="text-blue-900 text-base">{formatCurrency(currentBalance)}</strong>
-            </span>
-            <span className="text-blue-500 text-xs">(לוח הסילוקין מוצג מהיום)</span>
-          </div>
+        {valid && day < today() && (
+          <p className="flex items-start gap-2 p-3 bg-blue-50 border border-blue-200 rounded-xl text-sm text-blue-900">
+            <RefreshCw size={15} className="shrink-0 mt-0.5" />
+            <span>מאז {day.split("-").reverse().join("/")} {followsBank ? "ירדו התשלומים שבטבלה" : elapsed === 0 ? "לא עבר תשלום" : elapsed === 1 ? "עבר תשלום אחד" : `עברו ${elapsed} תשלומים`}, והיתרה המחושבת להיום היא <strong>{formatCurrency(edited.currentBalance)}</strong>.</span>
+          </p>
         )}
 
-        {/* ── Divergence warning ── */}
-        {diverges && (
-          <div className="flex items-center gap-2 p-3 bg-red-50 border border-red-200 rounded-xl text-sm text-red-700">
-            <AlertTriangle size={16} className="shrink-0" />
+        {plan && !ends && (
+          <p role="alert" className="flex items-start gap-2 p-3 bg-red-50 border border-red-200 rounded-xl text-sm text-red-800">
+            <AlertTriangle size={16} className="shrink-0 mt-0.5" />
             <span>
-              התשלום החודשי (<strong>{formatCurrency(payment)}</strong>) נמוך מהריבית החודשית{" "}
-              (<strong>{formatCurrency(monthlyInterest)}</strong>) — ההלוואה לא תיפרע!
+              {edited.monthlyPayment <= monthlyInterest
+                ? <>התשלום החודשי ({formatCurrency(edited.monthlyPayment)}) לא מכסה את הריבית החודשית ({formatCurrency(monthlyInterest)}), ולכן ההלוואה לא תיגמר.</>
+                : <>בתשלום הזה ההלוואה לא תיגמר גם אחרי 100 שנה.</>}
             </span>
-          </div>
+          </p>
         )}
 
-        {/* ── KPI cards ── */}
-        {!diverges && schedule.length > 0 && (
+        {ends && rows.length > 0 && (
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            {[
-              {
-                icon: <Calendar size={14} className="text-blue-500" />,
-                label: "חודשים לסיום",
-                value: String(totalMonths),
-                sub: formatDate(payoffDate),
-              },
-              {
-                icon: <TrendingDown size={14} className="text-amber-500" />,
-                label: 'סה"כ ריבית',
-                value: formatCurrency(totalInterest),
-                sub: "עלות המימון",
-              },
-              {
-                icon: <Wallet size={14} className="text-emerald-500" />,
-                label: "ריבית חודש 1",
-                value: formatCurrency(schedule[0]?.interest ?? 0),
-                sub: `קרן: ${formatCurrency(schedule[0]?.principal ?? 0)}`,
-              },
-              {
-                icon: <Sigma size={14} className="text-violet-500" />,
-                label: 'סה"כ תשלומים',
-                value: formatCurrency(totalPaid),
-                sub: "קרן + ריבית",
-              },
-            ].map((k) => (
+            {cards.map((k) => (
               <div key={k.label} className="bg-slate-50 border border-slate-100 rounded-xl p-3">
-                <div className="flex items-center gap-1.5 text-xs text-slate-500 mb-1">
-                  {k.icon}{k.label}
-                </div>
+                <div className="flex items-center gap-1.5 text-xs text-slate-600 mb-1">{k.icon}{k.label}</div>
                 <p className="font-bold text-slate-800">{k.value}</p>
-                <p className="text-xs text-slate-400 mt-0.5">{k.sub}</p>
+                <p className="text-xs text-slate-500 mt-0.5">{k.sub}</p>
               </div>
             ))}
           </div>
         )}
 
-        {/* ── The bank's table ── */}
-        {bankRows && (
+        {!asBank && ends && rows.length > 0 && (
           <div>
-            <p className="text-xs font-semibold text-slate-500 mb-2">
-              הטבלה מהקובץ, {bankRows.length} תשלומים.{" "}
-              {followsBank ? "החישובים הולכים לפיה, כולל שינויי הריבית." : loan.useSchedule ? "אם תשמור את השינוי, החישובים כבר לא ילכו לפי הטבלה." : "החישובים לא הולכים לפיה, אלא לפי הריבית והתשלום שלמעלה."}
-            </p>
-            <ScheduleTable rows={bankRows} />
-          </div>
-        )}
-
-        {/* ── Amortization table ── */}
-        {!followsBank && schedule.length > 0 && (
-          <div>
-            <div className="flex items-center gap-2 mb-2">
-              <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide">לוח סילוקין</p>
-              {isHistoricDate && (
-                <span className="text-xs bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full">
-                  מחושב מהיום עם יתרה {formatCurrency(currentBalance)}
-                </span>
-              )}
-            </div>
-            <div className="overflow-auto rounded-xl border border-slate-200" style={{ maxHeight: "22rem" }}>
-              <table className="w-full text-sm min-w-[560px]">
-                <thead className="bg-slate-50 border-b border-slate-200" style={{ position: "sticky", top: 0, zIndex: 1 }}>
-                  <tr>
-                    {["חודש", "תאריך", "תשלום (₪)", "קרן (₪)", "ריבית (₪)", "יתרה (₪)"].map((h) => (
-                      <th key={h} className="px-3 py-2 text-right text-xs font-semibold text-slate-600 whitespace-nowrap bg-slate-50">
-                        {h}
-                      </th>
-                    ))}
-                  </tr>
+            <h3 className="text-sm font-semibold text-slate-600 mb-2">לוח סילוקין מהיום, לפי יתרה של {formatCurrency(edited.currentBalance)}</h3>
+            <div className="overflow-auto rounded-xl border border-slate-200 max-h-[22rem]" tabIndex={0} role="region" aria-label="לוח סילוקין">
+              <table className="w-full text-sm min-w-[480px] tabular-nums">
+                <thead className="bg-slate-50 sticky top-0">
+                  <tr>{["", "חודש", "תשלום (₪)", "קרן (₪)", "ריבית (₪)", ...(hasOther ? ["הצמדה ועמלות (₪)"] : []), "יתרה (₪)"].map((h) => <th key={h} className="px-3 py-2 text-right text-xs font-semibold text-slate-600 whitespace-nowrap">{h}</th>)}</tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {schedule.map((row) => (
-                    <tr
-                      key={row.month}
-                      className={`hover:bg-blue-50/40 transition-colors ${row.balance < 0.01 ? "bg-emerald-50" : ""}`}
-                    >
-                      <td className="px-3 py-2 font-medium text-blue-700 text-center w-14">{row.month}</td>
-                      <td className="px-3 py-2 text-slate-600 whitespace-nowrap">{formatDate(row.date)}</td>
-                      <td className="px-3 py-2 font-semibold text-slate-800 text-left tabular-nums">{Math.round(row.payment).toLocaleString()}</td>
-                      <td className="px-3 py-2 text-emerald-700 text-left tabular-nums">{Math.round(row.principal).toLocaleString()}</td>
-                      <td className="px-3 py-2 text-amber-600 text-left tabular-nums">{Math.round(row.interest).toLocaleString()}</td>
-                      <td className={`px-3 py-2 text-left tabular-nums font-semibold ${row.balance < 0.01 ? "text-emerald-600" : "text-slate-700"}`}>
-                        {row.balance < 0.01 ? "✓ שולם" : Math.round(row.balance).toLocaleString()}
-                      </td>
+                <tbody className="divide-y divide-slate-100 text-slate-700">
+                  {rows.map((r) => (
+                    <tr key={r.month} className={r.balance === 0 ? "bg-emerald-50 font-semibold" : ""}>
+                      <td className="px-3 py-1.5 text-slate-500">{r.month}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap">{monthOf(r.date)}</td>
+                      <td className="px-3 py-1.5">{money(r.payment)}</td>
+                      <td className="px-3 py-1.5">{money(r.principal)}</td>
+                      <td className="px-3 py-1.5">{money(r.interest)}</td>
+                      {hasOther && <td className="px-3 py-1.5">{money(r.other)}</td>}
+                      <td className="px-3 py-1.5">{r.balance === 0 ? "שולם" : money(r.balance)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -365,7 +162,20 @@ export function LoanDetail({ open, loan, onSave, onClose }: LoanDetailProps) {
           </div>
         )}
 
-        {/* ── Footer ── */}
+        {bankRows && (
+          <div>
+            <p className="text-sm text-slate-600 mb-2">
+              הטבלה מהקובץ, {count(bankRows.length, "תשלום אחד", "תשלומים")}.{" "}
+              {asBank ? "החישובים הולכים לפיה, כולל שינויי הריבית."
+                : followsBank ? "החישובים הולכים לפי הריבית והתשלומים שבה, מהיתרה שהקלדת."
+                : loan.useSchedule ? "אם תשמור את השינוי, החישובים כבר לא ילכו לפי הטבלה." : "החישובים לא הולכים לפיה, אלא לפי הריבית והתשלום שלמעלה."}
+            </p>
+            <ScheduleTable rows={bankRows} />
+          </div>
+        )}
+
+        {!valid && !problem && <p role="alert" className="text-sm text-red-700">{loanProblem(edited)}</p>}
+        {problem && <p role="alert" className="text-sm text-red-700">{problem}</p>}
         <div className="flex justify-end gap-3 pt-2 border-t border-slate-100">
           <Button variant="secondary" onClick={onClose}>ביטול</Button>
           <Button variant="success" onClick={handleSave}>שמור שינויים</Button>

@@ -11,5 +11,6 @@ export default async function AdminUserPage({ params }: { params: Promise<{ user
   const { userId } = await params;
   const { rows } = await db().query("select id, email from users where id = $1", [userId]);
   if (!rows[0]) notFound();
-  return <AdminUserWorkspace userId={rows[0].id} email={rows[0].email} initialLoans={await getLoans(rows[0].id)} />;
+  const { loans, version } = await getLoans(rows[0].id);
+  return <AdminUserWorkspace userId={rows[0].id} email={rows[0].email} initialLoans={loans} version={version} />;
 }

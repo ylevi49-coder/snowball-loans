@@ -6,6 +6,9 @@ import {
   Eye, ChevronDown, ChevronUp,
 } from "lucide-react";
 import type { Loan } from "@/types";
+import { KeepSignedIn } from "./KeepSignedIn";
+import { STATUS_LABELS } from "./ui/field";
+import { formatCurrency } from "@/lib/utils";
 
 /* ─── Types ─── */
 type AdminUser = {
@@ -72,7 +75,7 @@ export function AdminPanel({ myId }: { myId: string }) {
         if (json.link) { setLink({ email, url: json.link }); setNewEmail(""); }
         await fetchUsers();
       }
-    } catch (e) { setToast({ msg: String(e), ok: false }); }
+    } catch (e) { console.error(e); setToast({ msg: "אין חיבור לשרת, אפשר לנסות שוב", ok: false }); }
     setActionLoading(null);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -88,6 +91,7 @@ export function AdminPanel({ myId }: { myId: string }) {
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-50 to-purple-50/30" dir="rtl">
 
+      <KeepSignedIn />
       {/* Toast */}
       {toast && (
         <div className={`fixed top-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-5 py-3 rounded-2xl shadow-xl text-sm font-medium ${toast.ok ? "bg-emerald-600" : "bg-red-600"} text-white`}>
@@ -105,7 +109,7 @@ export function AdminPanel({ myId }: { myId: string }) {
               </div>
               <div>
                 <p className="font-bold text-slate-800">אישור פעולה</p>
-                <p className="text-xs text-slate-400">{confirm.label}</p>
+                <p className="text-xs text-slate-500">{confirm.label}</p>
               </div>
             </div>
             <p className="text-sm text-slate-600 mb-1">עבור:</p>
@@ -132,7 +136,7 @@ export function AdminPanel({ myId }: { myId: string }) {
             </div>
             <div>
               <h1 className="font-bold text-slate-800 text-lg leading-tight">פאנל ניהול</h1>
-              <p className="text-xs text-slate-400">כדור שלג — ניהול משתמשים</p>
+              <p className="text-xs text-slate-500">כדור שלג — ניהול משתמשים</p>
             </div>
           </div>
           <div className="flex gap-2">
@@ -147,7 +151,7 @@ export function AdminPanel({ myId }: { myId: string }) {
       </header>
 
       <main className="max-w-7xl mx-auto px-4 py-6 space-y-6">
-        {loading   && <div className="text-center py-16 text-slate-400">טוען נתונים...</div>}
+        {loading   && <div className="text-center py-16 text-slate-500">טוען נתונים...</div>}
         {pageError && <div className="bg-red-50 border border-red-200 rounded-2xl p-8 text-center text-red-700">{pageError}</div>}
 
         {!loading && !pageError && (
@@ -158,10 +162,10 @@ export function AdminPanel({ myId }: { myId: string }) {
                 { label: "משתמשים",    val: users.length,                          cls: "text-slate-800" },
                 { label: "עם הלוואות", val: users.filter(u=>u.loanCount>0).length, cls: "text-blue-600"  },
                 { label: "חסומים",     val: users.filter(u=>u.isBanned).length,    cls: "text-red-500"   },
-                { label: "סך חוב",     val: `₪${(totalDebt/1000).toFixed(0)}K`,    cls: "text-amber-600" },
+                { label: "סך חוב",     val: formatCurrency(totalDebt),    cls: "text-amber-600" },
               ].map(s => (
                 <div key={s.label} className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm text-center">
-                  <p className={`text-3xl font-bold ${s.cls}`}>{s.val}</p>
+                  <p className={`text-xl sm:text-3xl font-bold ${s.cls}`}>{s.val}</p>
                   <p className="text-xs text-slate-500 mt-1">{s.label}</p>
                 </div>
               ))}
@@ -194,12 +198,12 @@ export function AdminPanel({ myId }: { myId: string }) {
             {/* Users */}
             <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
               <div className="px-5 py-4 border-b border-slate-100 flex items-center gap-2">
-                <Users size={18} className="text-slate-400"/>
+                <Users size={18} className="text-slate-500"/>
                 <h2 className="font-semibold text-slate-700">רשימת משתמשים</h2>
-                <span className="mr-auto text-xs text-slate-400">לחץ על שורה לפתיחת אפשרויות</span>
+                <span className="mr-auto text-xs text-slate-500">לחץ על שורה לפתיחת אפשרויות</span>
               </div>
 
-              {users.length === 0 && <div className="p-12 text-center text-slate-400 text-sm">אין משתמשים</div>}
+              {users.length === 0 && <div className="p-12 text-center text-slate-500 text-sm">אין משתמשים</div>}
 
               <div className="divide-y divide-slate-100">
                 {users.map(u => {
@@ -211,6 +215,8 @@ export function AdminPanel({ myId }: { myId: string }) {
                       {/* Row */}
                       <div
                         onClick={() => setExpandedId(isExpanded ? null : u.id)}
+                        role="button" tabIndex={0} aria-expanded={isExpanded}
+                        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setExpandedId(isExpanded ? null : u.id); } }}
                         className={`px-5 py-4 flex items-center gap-3 hover:bg-slate-50 cursor-pointer transition-colors ${u.isBanned ? "bg-red-50/50" : ""}`}
                       >
                         <div className={`w-9 h-9 rounded-full flex items-center justify-center font-bold text-sm flex-shrink-0 ${u.isBanned ? "bg-red-100 text-red-600" : "bg-blue-100 text-blue-700"}`}>
@@ -223,19 +229,19 @@ export function AdminPanel({ myId }: { myId: string }) {
                             {u.isAdmin && <span className="text-xs bg-purple-100 text-purple-700 px-2 py-0.5 rounded-full">מנהל</span>}
                             {!u.hasPassword && <span className="text-xs bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full">עוד לא בחר סיסמה</span>}
                           </div>
-                          <p className="text-xs text-slate-400 mt-0.5">
+                          <p className="text-xs text-slate-500 mt-0.5">
                             נרשם: {fmt(u.created_at)}{u.last_sign_in_at && ` · כניסה אחרונה: ${fmt(u.last_sign_in_at)}`}
                           </p>
                         </div>
                         <div className="text-center min-w-16 hidden sm:block">
                           <p className="font-semibold text-slate-700">{u.loanCount}</p>
-                          <p className="text-xs text-slate-400">הלוואות</p>
+                          <p className="text-xs text-slate-500">הלוואות</p>
                         </div>
                         <div className="text-center min-w-24 hidden md:block">
-                          <p className="font-semibold text-slate-700">₪{Math.round(u.totalDebt).toLocaleString()}</p>
-                          <p className="text-xs text-slate-400">חוב</p>
+                          <p className="font-semibold text-slate-700">{formatCurrency(u.totalDebt)}</p>
+                          <p className="text-xs text-slate-500">חוב</p>
                         </div>
-                        {isExpanded ? <ChevronUp size={16} className="text-slate-400 flex-shrink-0"/> : <ChevronDown size={16} className="text-slate-400 flex-shrink-0"/>}
+                        {isExpanded ? <ChevronUp size={16} className="text-slate-500 flex-shrink-0"/> : <ChevronDown size={16} className="text-slate-500 flex-shrink-0"/>}
                       </div>
 
                       {/* Expanded */}
@@ -254,12 +260,12 @@ export function AdminPanel({ myId }: { myId: string }) {
                               <a href={`/admin/user/${u.id}`} className="flex items-center gap-2 text-xs font-medium px-3 py-2 rounded-lg transition-colors bg-indigo-50 text-indigo-700 hover:bg-indigo-100 w-full">
                                 <Eye size={13}/> פתח חשבון מלא
                               </a>
-                              <p className="text-xs text-slate-400 px-1">כל הטאבים: דשבורד, הלוואות, גרפים, תוכנית, תרחישים</p>
+                              <p className="text-xs text-slate-500 px-1">כל הטאבים: דשבורד, הלוואות, גרפים, תוכנית, תרחישים</p>
                             </ActionGroup>
 
                             {/* ניהול חשבון */}
                             <ActionGroup title="ניהול חשבון">
-                              {u.id === myId ? <p className="text-xs text-slate-400 px-1">זה החשבון שלך</p> : u.isBanned
+                              {u.id === myId ? <p className="text-xs text-slate-500 px-1">זה החשבון שלך</p> : u.isBanned
                                 ? <Btn icon={<CheckCircle size={13}/>} label="שחרר חסימה" color="emerald" loading={ld("unban_user")} onClick={() => doAction("unban_user", u.id, u.email)}/>
                                 : <Btn icon={<Ban size={13}/>} label="חסום משתמש" color="orange" loading={ld("ban_user")} onClick={() => setConfirm({ userId:u.id, email:u.email, action:"ban_user", label:"חסימת משתמש" })}/>
                               }
@@ -270,7 +276,7 @@ export function AdminPanel({ myId }: { myId: string }) {
 
                           {/* Edit email */}
                           <div className="mb-4">
-                            <p className="text-xs font-semibold text-slate-400 uppercase tracking-wide mb-2">שינוי אימייל</p>
+                            <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">שינוי אימייל</p>
                             {editEmailId === u.id ? (
                               <div className="flex gap-2">
                                 <input type="email" value={editEmailVal} onChange={e => setEditEmailVal(e.target.value)}
@@ -290,10 +296,10 @@ export function AdminPanel({ myId }: { myId: string }) {
                           {/* Loans summary */}
                           {u.loans.length > 0 && (
                             <div>
-                              <p className="text-xs font-semibold text-slate-400 uppercase tracking-wide mb-2">סיכום הלוואות ({u.loanCount})</p>
+                              <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">סיכום הלוואות ({u.loanCount})</p>
                               <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
                                 <table className="w-full text-sm">
-                                  <thead className="bg-slate-50 border-b border-slate-100 text-xs text-slate-400">
+                                  <thead className="bg-slate-50 border-b border-slate-100 text-xs text-slate-500">
                                     <tr>
                                       <th className="text-right px-4 py-2 font-medium">שם</th>
                                       <th className="text-right px-4 py-2 font-medium">יתרה</th>
@@ -306,12 +312,12 @@ export function AdminPanel({ myId }: { myId: string }) {
                                     {u.loans.map((loan, i) => (
                                       <tr key={i} className="text-slate-700">
                                         <td className="px-4 py-2.5 font-medium">{loan.name}</td>
-                                        <td className="px-4 py-2.5">₪{(loan.currentBalance??0).toLocaleString()}</td>
+                                        <td className="px-4 py-2.5">{formatCurrency(loan.currentBalance ?? 0)}</td>
                                         <td className="px-4 py-2.5">{loan.annualInterestRate}%</td>
-                                        <td className="px-4 py-2.5">₪{(loan.monthlyPayment??0).toLocaleString()}</td>
+                                        <td className="px-4 py-2.5">{formatCurrency(loan.monthlyPayment ?? 0)}</td>
                                         <td className="px-4 py-2.5">
                                           <span className={`inline-flex px-2 py-0.5 rounded-full text-xs font-medium ${loan.status==="active" ? "bg-green-100 text-green-700" : "bg-slate-100 text-slate-500"}`}>
-                                            {loan.status==="active" ? "פעיל" : "סגור"}
+                                            {STATUS_LABELS[loan.status] ?? loan.status}
                                           </span>
                                         </td>
                                       </tr>
@@ -339,7 +345,7 @@ export function AdminPanel({ myId }: { myId: string }) {
 function ActionGroup({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <div className="bg-white border border-slate-200 rounded-2xl p-3">
-      <p className="text-xs font-semibold text-slate-400 uppercase tracking-wide mb-2">{title}</p>
+      <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">{title}</p>
       <div className="flex flex-col gap-1.5">{children}</div>
     </div>
   );

@@ -1,23 +1,26 @@
 "use client";
-import { useRef, useState, type ReactNode } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Loan, PayoffPlan, PayoffStrategy } from "@/types";
-import { runPayoffSimulation, runBaselineSimulation } from "@/lib/snowballEngine";
+import { planStart, runPayoffSimulation, runBaselineSimulation } from "@/lib/snowballEngine";
 import { SAMPLE_LOANS } from "@/lib/sampleLoans";
-import { parseLoans } from "@/lib/schemas";
+import { listProblem, parseLoans } from "@/lib/schemas";
 import { atToday } from "@/lib/schedule";
-import { formatDate, today } from "@/lib/utils";
+import { movedOn } from "@/lib/editLoan";
+import { ApiError } from "@/lib/clientApi";
+import { formatCurrency, formatDate, months, today } from "@/lib/utils";
 import { Dashboard } from "@/components/Dashboard";
 import { LoanTable } from "@/components/LoanTable";
 import { LoanForm } from "@/components/LoanForm";
 import { LoanDetail } from "@/components/LoanDetail";
 import { Charts } from "@/components/Charts";
 import { ActionPlan } from "@/components/ActionPlan";
+import { PlanNotes } from "@/components/PlanNotes";
 import { ScenarioComparison } from "@/components/ScenarioComparison";
 import { ImportWizard } from "@/components/ImportWizard";
 import { Button } from "@/components/ui/button";
 import {
   LayoutDashboard, CreditCard, BarChart3, ListChecks, GitCompare, Upload, AlertTriangle,
-  Download, Save, Plus, Snowflake, TrendingDown, Minus, Loader2, FlaskConical,
+  Download, FolderOpen, Plus, Clock, Snowflake, TrendingDown, Minus, Loader2, FlaskConical,
 } from "lucide-react";
 
 const TABS = [
@@ -31,13 +34,18 @@ const TABS = [
 type TabId = (typeof TABS)[number]["id"];
 type LocalStrategy = PayoffStrategy | "baseline";
 
-const STRATEGY_OPTIONS: { value: LocalStrategy; label: string; icon: typeof Snowflake }[] = [
-  { value: "snowball",  label: "כדור שלג",      icon: Snowflake   },
-  { value: "avalanche", label: "מפולת",          icon: TrendingDown },
-  { value: "baseline",  label: "ללא אסטרטגיה",  icon: Minus        },
+const STRATEGY_OPTIONS: { value: LocalStrategy; label: string; icon: typeof Snowflake; help: string }[] = [
+  { value: "snowball",  label: "כדור שלג",      icon: Snowflake,    help: "כל הכסף הפנוי הולך להלוואה עם היתרה הקטנה ביותר, וכשהיא נגמרת התשלום שלה עובר להבאה." },
+  { value: "avalanche", label: "מפולת",          icon: TrendingDown, help: "כל הכסף הפנוי הולך להלוואה היקרה ביותר. בדרך כלל זו הדרך שחוסכת הכי הרבה ריבית." },
+  { value: "baseline",  label: "ללא אסטרטגיה",  icon: Minus,        help: "כל הלוואה משלמת רק את התשלום שלה, בלי תשלום נוסף." },
 ];
 
 type SaveState = "idle" | "saving" | "saved" | "error";
+type Plans = Record<LocalStrategy, PayoffPlan | null>;
+
+/** Loans as they stand today. A typed balance without a date counts from now. */
+const opened = (loans: Loan[]): Loan[] =>
+  loans.map((l) => (l.useSchedule || l.balanceDate ? atToday(l) : { ...l, balanceDate: today() }));
 
 interface Props {
   initialLoans: Loan[];
@@ -46,11 +54,13 @@ interface Props {
   /** Saves the whole list. Throws with a message for the person when it did not save. */
   save: (loans: Loan[]) => Promise<void>;
   headerExtra?: ReactNode;
+  /** Where this browser remembers the chosen strategy and the extra payment. */
+  memoryKey: string;
 }
 
 /** The whole loans screen. The person's own page and the admin's view of a user both use it. */
-export function LoanWorkspace({ initialLoans, subtitle, exportName, save, headerExtra }: Props) {
-  const [loans, setLoans] = useState<Loan[]>(() => initialLoans.map((l) => atToday(l)));
+export function LoanWorkspace({ initialLoans, subtitle, exportName, save, headerExtra, memoryKey }: Props) {
+  const [loans, setLoans] = useState<Loan[]>(() => opened(initialLoans));
   const [demo, setDemo] = useState(false);
   const [activeTab, setActiveTab] = useState<TabId>("dashboard");
   const [strategy, setStrategy] = useState<LocalStrategy>("snowball");
@@ -59,9 +69,42 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
   const [showImport, setShowImport] = useState(false);
   const [editingLoan, setEditingLoan] = useState<Loan | null>(null);
   const [detailLoan, setDetailLoan] = useState<Loan | null>(null);
-  const [plans, setPlans] = useState<Record<LocalStrategy, PayoffPlan | null> | null>(null);
   const [saveState, setSaveState] = useState<SaveState>("idle");
-  const [saveError, setSaveError] = useState("");
+  const [saveError, setSaveError] = useState<{ message: string; status: number }>({ message: "", status: 0 });
+
+  /* The choice stays on this device between visits. Without storage it simply starts over. */
+  useEffect(() => {
+    try {
+      const kept = JSON.parse(localStorage.getItem(memoryKey) ?? "{}");
+      if (STRATEGY_OPTIONS.some((o) => o.value === kept.strategy)) setStrategy(kept.strategy);
+      if (Number(kept.extra) > 0) setExtraInput(String(kept.extra));
+    } catch { /* starts over */ }
+  }, [memoryKey]);
+  const remember = (next: { strategy?: LocalStrategy; extra?: string }) => {
+    try { localStorage.setItem(memoryKey, JSON.stringify({ strategy, extra: extraInput, ...next })); } catch { /* not kept */ }
+  };
+
+  /* A window can stay open for days, and a payment day passes. */
+  const [day, setDay] = useState(today);
+  useEffect(() => {
+    const check = () => {
+      if (today() === day) return;
+      setDay(today());
+      setLoans((ls) => opened(ls));
+    };
+    const timer = setInterval(check, 60_000);
+    document.addEventListener("visibilitychange", check);
+    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", check); };
+  }, [day]);
+
+  /* A change that is not on the server yet would be lost with the page. */
+  const pending = saveState === "saving" || saveState === "error";
+  useEffect(() => {
+    if (!pending) return;
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [pending]);
 
   /* Saves run one after the other and only the newest list is sent, so an old one never lands last. */
   const queue = useRef<{ busy: boolean; next: Loan[] | null }>({ busy: false, next: null });
@@ -80,25 +123,25 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
       setSaveState("saved");
     } catch (err) {
       setSaveState("error");
-      setSaveError(err instanceof Error ? err.message : "");
+      setSaveError({ message: err instanceof Error ? err.message : "", status: err instanceof ApiError ? err.status : 0 });
     } finally {
       q.busy = false;
     }
   };
 
-  const change = (next: Loan[], opts: { keepPlan?: boolean } = {}) => {
+  const change = (next: Loan[]) => {
     setLoans(next);
-    if (!opts.keepPlan) setPlans(null);
     if (!demo) void persist(next);
   };
 
-  /* The first real loan replaces the example. */
+  /* The first real loan replaces the example. A loan with a known id takes the place of the old one. */
   const add = (added: Loan[]) => {
     const base = demo ? [] : loans;
-    const next = [...base, ...added.map((l, i) => ({ ...l, priority: base.length + i }))];
+    const known = new Set(base.map((l) => l.id));
+    const fresh = added.filter((l) => !known.has(l.id));
+    const next = [...base.map((l) => added.find((n) => n.id === l.id) ?? l), ...fresh.map((l, i) => ({ ...l, priority: base.length + i }))];
     setDemo(false);
     setLoans(next);
-    setPlans(null);
     void persist(next);
   };
 
@@ -107,24 +150,28 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
     else add([loan]);
   };
 
-  const startDemo = () => { setLoans(SAMPLE_LOANS); setDemo(true); setPlans(null); };
-  const endDemo = () => { setLoans([]); setDemo(false); setPlans(null); };
+  const startDemo = () => { setLoans(SAMPLE_LOANS); setDemo(true); };
+  const endDemo = () => { setLoans([]); setDemo(false); };
 
-  const active = loans.filter((l) => l.status === "active" && l.currentBalance > 0);
-  const extraPayment = Math.max(0, parseFloat(extraInput) || 0);
-
-  const calculate = () => {
-    if (active.length === 0) return;
-    setPlans({
-      baseline: runBaselineSimulation(active),
-      snowball: runPayoffSimulation(active, extraPayment, "snowball"),
-      avalanche: runPayoffSimulation(active, extraPayment, "avalanche"),
+  const extraPayment = useDeferredValue(Math.max(0, parseFloat(extraInput) || 0));
+  const plans = useMemo<Plans | null>(() => {
+    if (!loans.some((l) => l.status === "active" && l.currentBalance > 0)) return null;
+    return {
+      baseline: runBaselineSimulation(loans),
+      snowball: runPayoffSimulation(loans, extraPayment, "snowball"),
+      avalanche: runPayoffSimulation(loans, extraPayment, "avalanche"),
       manual: null,
-    });
-  };
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loans, extraPayment, day]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const start = useMemo(() => planStart(loans), [loans, day]);
 
   const plan = plans?.[strategy] ?? null;
   const baselinePlan = plans?.baseline ?? null;
+  const outside = loans.filter((l) => l.status === "grace" || l.status === "frozen");
+  const behind = demo ? [] : loans.flatMap((l) => { const next = movedOn(l); return next ? [{ loan: l, now: next.currentBalance }] : []; });
+  const moveOn = () => change(loans.map((l) => movedOn(l) ?? l));
 
   const exportJSON = () => {
     const blob = new Blob([JSON.stringify(loans, null, 2)], { type: "application/json" });
@@ -141,10 +188,16 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
       const file = input.files?.[0];
       if (!file) return;
       let data: Loan[] | null = null;
-      try { data = parseLoans(JSON.parse(await file.text())); } catch { /* reported below */ }
-      if (!data) { window.alert("הקובץ לא תקין, ושום דבר לא השתנה"); return; }
-      if (!demo && loans.length > 0 && !window.confirm(`הקובץ יחליף את ${loans.length} ההלוואות שיש עכשיו. להמשיך?`)) return;
-      setDemo(false); setLoans(data); setPlans(null); void persist(data);
+      let problem: string | null = null;
+      try {
+        const raw = JSON.parse(await file.text());
+        data = parseLoans(raw);
+        if (!data && Array.isArray(raw)) problem = listProblem(raw);
+      } catch { /* reported below */ }
+      if (!data) { window.alert(`הקובץ לא תקין, ושום דבר לא השתנה. ${problem ?? ""}`); return; }
+      data = opened(data);
+      if (!demo && loans.length > 0 && !window.confirm(`הקובץ יחליף את ${loans.length === 1 ? "ההלוואה שיש" : `${loans.length} ההלוואות שיש`} עכשיו. להמשיך?`)) return;
+      setDemo(false); setLoans(data); void persist(data);
     };
     input.click();
   };
@@ -155,7 +208,7 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-50 to-blue-50/30">
       {/* ── Header ── */}
-      <header className="bg-white border-b border-slate-200 sticky top-0 z-40 shadow-sm">
+      <header className="bg-white border-b border-slate-200 sm:sticky top-0 z-40 shadow-sm">
         <div className="max-w-7xl mx-auto px-4 py-3 flex flex-wrap gap-y-2 items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 bg-blue-600 rounded-xl flex items-center justify-center">
@@ -163,24 +216,24 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
             </div>
             <div>
               <h1 className="font-bold text-slate-800 text-lg leading-tight">כדור שלג</h1>
-              <p className="text-xs text-slate-400 truncate max-w-48">{subtitle}</p>
+              <p className="text-xs text-slate-500 truncate max-w-48">{subtitle}</p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            <Button variant="ghost" size="sm" aria-label="טען JSON" onClick={importJSON}>
-              <Download size={14} /><span className="hidden sm:inline">טען JSON</span>
+          <div className="flex flex-wrap items-center justify-end gap-1 sm:gap-2">
+            <Button variant="ghost" size="sm" aria-label="שחזור מגיבוי" title="פותח קובץ גיבוי שנשמר מכאן" onClick={importJSON}>
+              <FolderOpen size={16} /><span className="hidden md:inline">שחזור מגיבוי</span>
             </Button>
-            <Button variant="ghost" size="sm" aria-label="שמור JSON" onClick={exportJSON}>
-              <Save size={14} /><span className="hidden sm:inline">שמור JSON</span>
+            <Button variant="ghost" size="sm" aria-label="גיבוי לקובץ" title="שומר את כל ההלוואות בקובץ במחשב" onClick={exportJSON}>
+              <Download size={16} /><span className="hidden md:inline">גיבוי לקובץ</span>
             </Button>
             <Button variant="ghost" size="sm" aria-label="ייבוא קובץ" onClick={() => setShowImport(true)}>
-              <Upload size={14} /><span className="hidden sm:inline">ייבוא קובץ</span>
+              <Upload size={16} />ייבוא קובץ
             </Button>
             <Button variant="primary" size="sm" onClick={openNew}>
               <Plus size={14} />הלוואה חדשה
             </Button>
-            {saveState === "saving" && <span className="flex items-center gap-1 text-xs text-slate-400"><Loader2 size={12} className="animate-spin" />שומר</span>}
-            {saveState === "saved" && <span className="text-xs text-emerald-600 font-medium">✓ נשמר</span>}
+            {saveState === "saving" && <span className="flex items-center gap-1 text-xs text-slate-500"><Loader2 size={12} className="animate-spin" />שומר</span>}
+            {saveState === "saved" && <span className="text-xs text-emerald-700 font-medium">✓ נשמר</span>}
             {headerExtra}
           </div>
         </div>
@@ -210,8 +263,19 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
         {saveState === "error" && (
           <div role="alert" className="flex flex-wrap items-center gap-3 p-4 bg-red-50 border border-red-200 rounded-2xl text-sm text-red-800">
             <AlertTriangle size={16} className="shrink-0" />
-            <span className="flex-1">השינוי האחרון לא נשמר. {saveError}</span>
-            <Button variant="danger" size="sm" onClick={() => void persist(loans)}>נסה לשמור שוב</Button>
+            {saveError.status === 409 ? (
+              <>
+                <span className="flex-1 min-w-56">{saveError.message}. השינוי האחרון שלך לא נשמר, כדי לא למחוק את מה שהשתנה שם.</span>
+                <Button variant="secondary" size="sm" onClick={exportJSON}>שמור את מה שמוצג כאן בקובץ</Button>
+                <Button variant="danger" size="sm" onClick={() => { setSaveState("idle"); setTimeout(() => window.location.reload()); }}>טען את הנתונים העדכניים</Button>
+              </>
+            ) : (
+              <>
+                <span className="flex-1 min-w-56">השינוי האחרון לא נשמר. {saveError.message}{saveError.status === 401 && " נכנסים בחלון נוסף, חוזרים לכאן ומנסים לשמור שוב."}</span>
+                {saveError.status === 401 && <a href="/login" target="_blank" rel="noopener" className="font-medium underline">כניסה בחלון נוסף</a>}
+                <Button variant="danger" size="sm" onClick={() => void persist(loans)}>נסה לשמור שוב</Button>
+              </>
+            )}
           </div>
         )}
         {demo && (
@@ -219,6 +283,16 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
             <FlaskConical size={16} className="shrink-0" />
             <span className="flex-1">אלה נתוני דוגמה ולא נשמר מהם כלום. הלוואה ראשונה שתוסיף תחליף אותם.</span>
             <Button variant="secondary" size="sm" onClick={endDemo}>סגור את הדוגמה</Button>
+          </div>
+        )}
+        {behind.length > 0 && (
+          <div className="flex flex-wrap items-center gap-3 p-4 bg-blue-50 border border-blue-200 rounded-2xl text-sm text-blue-900">
+            <Clock size={16} className="shrink-0" />
+            <span className="flex-1 min-w-56">
+              מאז שהוקלדה היתרה עברו תשלומים. לפי התשלומים היא אמורה להיות עכשיו:{" "}
+              {behind.map(({ loan, now }, i) => <span key={loan.id}>{i > 0 && ", "}{loan.name} <strong>{formatCurrency(now)}</strong> במקום {formatCurrency(loan.currentBalance)}</span>)}.
+            </span>
+            <Button variant="secondary" size="sm" onClick={moveOn}>עדכן לפי התשלומים</Button>
           </div>
         )}
         {loans.length === 0 && (
@@ -234,70 +308,73 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
         )}
 
         {/* ── Strategy bar ── */}
-        <div className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-wrap items-center gap-4 shadow-sm">
-          <div>
-            <p className="text-xs text-slate-500 mb-1">אסטרטגיה</p>
-            <div className="flex flex-wrap gap-1">
-              {STRATEGY_OPTIONS.map((opt) => {
-                const Icon = opt.icon;
-                return (
-                  <button
-                    key={opt.value}
-                    onClick={() => setStrategy(opt.value)}
-                    aria-pressed={strategy === opt.value}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
-                      strategy === opt.value
-                        ? "bg-blue-600 text-white"
-                        : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                    }`}
-                  >
-                    <Icon size={13} />{opt.label}
-                  </button>
-                );
-              })}
+        {plans && (
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-wrap items-end gap-4 shadow-sm">
+            <div>
+              <p className="text-xs text-slate-600 mb-1">איך לפרוע</p>
+              <div className="flex flex-wrap gap-1">
+                {STRATEGY_OPTIONS.map((opt) => {
+                  const Icon = opt.icon;
+                  return (
+                    <button
+                      key={opt.value}
+                      onClick={() => { setStrategy(opt.value); remember({ strategy: opt.value }); }}
+                      aria-pressed={strategy === opt.value}
+                      title={opt.help}
+                      className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
+                        strategy === opt.value
+                          ? "bg-blue-600 text-white"
+                          : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                      }`}
+                    >
+                      <Icon size={13} />{opt.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          </div>
 
-          <div className="flex-1 min-w-40">
-            <p className="text-xs text-slate-500 mb-1">תשלום נוסף חודשי (₪)</p>
-            <input
-              type="number" min="0" inputMode="decimal" aria-label="תשלום נוסף חודשי" value={extraInput}
-              onChange={(e) => { setExtraInput(e.target.value); setPlans(null); }}
-              className="w-full border border-slate-200 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-300"
-              placeholder="0"
-            />
-          </div>
+            <label className="flex-1 min-w-40 text-xs text-slate-600">
+              תשלום נוסף בכל חודש, מעבר לתשלומים הרגילים (₪)
+              <input
+                type="number" min="0" inputMode="decimal" aria-label="תשלום נוסף חודשי" value={extraInput}
+                disabled={strategy === "baseline"}
+                onChange={(e) => { setExtraInput(e.target.value); remember({ extra: e.target.value }); }}
+                className="mt-1 w-full border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-slate-100 disabled:text-slate-500"
+                placeholder="0"
+              />
+            </label>
 
-          <div className="flex items-end">
-            <Button variant="primary" onClick={calculate} disabled={active.length === 0}>
-              חשב תוכנית
-            </Button>
+            {plan && plan.unpaidLoans.length === 0 && (
+              <p className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-slate-700 py-1.5">
+                <span>סיום: <strong className="text-blue-700">{formatDate(plan.payoffDate)}</strong></span>
+                <span>ריבית: <strong className="text-amber-700">{formatCurrency(plan.totalInterest)}</strong></span>
+                <span>{months(plan.totalMonths)}</span>
+              </p>
+            )}
+            <p className="w-full text-xs text-slate-500">{STRATEGY_OPTIONS.find((o) => o.value === strategy)?.help}</p>
           </div>
-
-          {plan && plan.unpaidLoans.length === 0 && (
-            <div className="flex flex-wrap items-center gap-4 text-sm text-slate-600 border-r border-slate-200 pr-4">
-              <span>סיום: <strong className="text-blue-700">{formatDate(plan.payoffDate)}</strong></span>
-              <span>ריבית: <strong className="text-amber-700">₪{plan.totalInterest.toLocaleString()}</strong></span>
-              <span>{plan.totalMonths} חודשים</span>
-            </div>
-          )}
-        </div>
+        )}
 
         {plan && plan.unpaidLoans.length > 0 && (
           <div role="alert" className="flex items-start gap-2 p-4 bg-red-50 border border-red-200 rounded-2xl text-sm text-red-800">
             <AlertTriangle size={16} className="shrink-0 mt-0.5" />
-            <span>התשלום לא מכסה את הריבית, ולכן אלה לא ייגמרו: <strong>{plan.unpaidLoans.join(", ")}</strong>. צריך להגדיל את התשלום החודשי או את התשלום הנוסף.</span>
+            <span>בתשלומים האלה לא ייגמרו: <strong>{plan.unpaidLoans.join(", ")}</strong>. צריך להגדיל את התשלום החודשי או את התשלום הנוסף.</span>
           </div>
+        )}
+        {plans && outside.length > 0 && (
+          <p className="text-sm text-slate-600">לא נכללות בתוכנית: {outside.map((l) => `${l.name} (${l.status === "grace" ? "גרייס" : "קפוא"})`).join(", ")}. החוב עליהן, {formatCurrency(outside.reduce((s, l) => s + l.currentBalance, 0))}, נספר ביתרה הכוללת.</p>
         )}
 
         {/* ── Tab content ── */}
         {activeTab === "dashboard" && (
-          <Dashboard loans={loans} optimized={plan} baseline={baselinePlan} strategyName={strategyLabel} />
+          <Dashboard loans={loans} start={start} optimized={strategy === "baseline" ? null : plan} baseline={baselinePlan} strategyName={strategyLabel} />
         )}
 
         {activeTab === "loans" && (
           <LoanTable
             loans={loans}
+            start={start}
             onEdit={(loan) => { setEditingLoan(loan); setShowForm(true); }}
             onDelete={(id) => change(loans.filter((l) => l.id !== id))}
             onAdd={openNew}
@@ -321,6 +398,7 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
             currentStrategy={strategy}
           />
         )}
+        {plan && activeTab !== "loans" && <PlanNotes first={plan.monthlyActions[0]?.date ?? today()} />}
       </main>
 
       {/* ── Modals ── */}
@@ -333,12 +411,14 @@ export function LoanWorkspace({ initialLoans, subtitle, exportName, save, header
 
       <ImportWizard
         open={showImport}
+        existing={demo ? [] : loans}
         onClose={() => setShowImport(false)}
         onImport={(imported) => { add(imported.map((l) => ({ ...l, startDate: l.startDate || today() }))); setShowImport(false); setActiveTab("loans"); }}
       />
 
       <LoanDetail
         open={detailLoan !== null}
+        start={start}
         loan={detailLoan}
         onSave={upsertLoan}
         onClose={() => setDetailLoan(null)}

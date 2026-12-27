@@ -3,20 +3,21 @@ import { afterEach, beforeAll, expect, test, vi } from "vitest";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { LoanWorkspace } from "@/components/LoanWorkspace";
+import { ApiError } from "@/lib/clientApi";
 import type { Loan } from "@/types";
 
 beforeAll(() => {
   // jsdom has no layout, and the charts ask for their size.
   globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} } as never;
 });
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); localStorage.clear(); });
 
 const loan = (name: string, extra: Partial<Loan> = {}): Loan => ({
   id: name, name, originalAmount: 12000, currentBalance: 10000, annualInterestRate: 6, monthlyPayment: 500,
   status: "active", priority: 0, startDate: "2025-01-01", ...extra,
 });
 const setup = (initialLoans: Loan[], save = vi.fn(async (_: Loan[]) => {})) => {
-  render(<LoanWorkspace initialLoans={initialLoans} subtitle="x" exportName="x" save={save} />);
+  render(<LoanWorkspace initialLoans={initialLoans} subtitle="x" exportName="x" memoryKey="test" save={save} />);
   return { save, user: userEvent.setup() };
 };
 async function addLoan(user: ReturnType<typeof userEvent.setup>, name: string) {
@@ -34,7 +35,6 @@ test("a new person sees an empty screen, and the example is never saved", async 
   expect(screen.getByText("עוד אין כאן הלוואות")).toBeTruthy();
   await user.click(screen.getByRole("button", { name: "הצג דוגמה" }));
   expect(screen.getByText(/אלה נתוני דוגמה/)).toBeTruthy();
-  await user.click(screen.getByRole("button", { name: "חשב תוכנית" }));
   expect(save).not.toHaveBeenCalled();
   await addLoan(user, "שלי");
   await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
@@ -65,12 +65,10 @@ test("a failed save is shown and can be tried again", async () => {
 
 test("all tabs open after calculating, and a loan that never ends is reported", async () => {
   const { user } = setup([loan("רכב"), loan("רעה", { currentBalance: 100000, annualInterestRate: 12, monthlyPayment: 100 })]);
-  await user.click(screen.getByRole("button", { name: "חשב תוכנית" }));
   expect(screen.getByRole("alert").textContent).toContain("רעה");
   for (const tab of ["הלוואות", "גרפים", "תוכנית פעולה", "השוואת תרחישים", "לוח בקרה"]) await user.click(screen.getByRole("button", { name: tab }));
   await user.clear(screen.getByLabelText("תשלום נוסף חודשי"));
   await user.type(screen.getByLabelText("תשלום נוסף חודשי"), "2000");
-  await user.click(screen.getByRole("button", { name: "חשב תוכנית" }));
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
@@ -78,7 +76,6 @@ test("a loan name can't run code in the print window", async () => {
   const write = vi.fn();
   vi.spyOn(window, "open").mockReturnValue({ document: { write, close() {} }, focus() {}, print() {} } as never);
   const { user } = setup([loan("<img src=x onerror=alert(1)>")]);
-  await user.click(screen.getByRole("button", { name: "חשב תוכנית" }));
   await user.click(screen.getByRole("button", { name: "תוכנית פעולה" }));
   await user.click(screen.getByRole("button", { name: /הדפסה/ }));
   expect(write.mock.calls[0][0]).not.toContain("<img");
@@ -109,7 +106,7 @@ test("importing unknown columns, matched by hand", async () => {
     await user.selectOptions(screen.getByRole("combobox", { name: col }), field);
   }
   await user.click(screen.getByRole("button", { name: "המשך לבדיקה" }));
-  await user.click(screen.getByRole("button", { name: /ייבא 1/ }));
+  await user.click(screen.getByRole("button", { name: /ייבא הלוואה אחת/ }));
   await waitFor(() => expect(save).toHaveBeenCalled());
   expect(save.mock.calls[0][0].map((l) => l.name)).toEqual(["קיימת", "רכב"]);
   expect(save.mock.calls[0][0][1]).toMatchObject({ currentBalance: 12500, annualInterestRate: 5.2, monthlyPayment: 640 });
@@ -145,7 +142,7 @@ test("nothing is imported in part until the person confirms having seen what is 
   await openFile(user, `פריים\n${H}\n${track(12000, [6, 6, 6, 6, 6, 6]).split("\n").slice(0, 4).join("\n")}\n`);
   await user.click(await screen.findByRole("button", { name: "המשך לבדיקה" }));
   expect(screen.getByText(/הטבלה נגמרת ביתרה/)).toBeTruthy();
-  const button = screen.getByRole("button", { name: /ייבא 1/ }) as HTMLButtonElement;
+  const button = screen.getByRole("button", { name: /ייבא הלוואה אחת/ }) as HTMLButtonElement;
   expect(button.disabled).toBe(true);
   await user.click(screen.getByLabelText(/ראיתי מה לא נקרא/));
   expect(button.disabled).toBe(false);
@@ -163,4 +160,125 @@ test("a bank's web page called xls is read, and a PDF without AI says why", asyn
   vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ error: "NO_API_KEY" }));
   await user.upload(document.getElementById("import-file-input") as HTMLInputElement, new File(["%PDF"], "a.pdf"));
   expect((await screen.findByRole("alert")).textContent).toContain("עדיין לא מחוברת");
+});
+
+test("the plan is there at once, and the choices are remembered on this device", async () => {
+  const { user } = setup([loan("רכב")]);
+  expect(screen.getByText(/סיום:/)).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "מפולת" }));
+  await user.clear(screen.getByLabelText("תשלום נוסף חודשי"));
+  await user.type(screen.getByLabelText("תשלום נוסף חודשי"), "300");
+  cleanup();
+  setup([loan("רכב")]);
+  expect((screen.getByLabelText("תשלום נוסף חודשי") as HTMLInputElement).value).toBe("300");
+  expect(screen.getByRole("button", { name: "מפולת" }).getAttribute("aria-pressed")).toBe("true");
+});
+
+test("a loan in grace is part of the debt, and the plan says that it is left out", () => {
+  setup([loan("רכב"), loan("לימודים", { currentBalance: 200000, status: "grace" })]);
+  expect(screen.getByText(/לא נכללות בתוכנית: לימודים \(גרייס\)/)).toBeTruthy();
+  expect(screen.getAllByText(/210,000/).length).toBeGreaterThan(0);
+});
+
+test("a balance typed months ago is offered an update, and changes only on a press", async () => {
+  const old = new Date(); old.setDate(1); old.setMonth(old.getMonth() - 6);
+  const { save, user } = setup([loan("רכב", { currentBalance: 12000, annualInterestRate: 0, monthlyPayment: 1000, balanceDate: old.toISOString().slice(0, 10) })]);
+  expect(save).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "עדכן לפי התשלומים" }));
+  await waitFor(() => expect(save).toHaveBeenCalled());
+  expect([5000, 6000]).toContain(save.mock.calls[0][0][0].currentBalance);
+  expect(screen.queryByRole("button", { name: "עדכן לפי התשלומים" })).toBeNull();
+});
+
+test("a number that can't be saved is refused in the dialog, with the reason", async () => {
+  const { save, user } = setup([loan("רכב")]);
+  await user.click(screen.getByRole("button", { name: "הלוואות" }));
+  await user.click(screen.getByText("רכב"));
+  const dialog = screen.getByRole("dialog");
+  const payment = within(dialog).getByLabelText("תשלום חודשי (₪)");
+  await user.clear(payment);
+  await user.type(payment, "-500");
+  await user.click(within(dialog).getByRole("button", { name: "שמור שינויים" }));
+  expect(within(dialog).getByRole("alert").textContent).toContain("התשלום החודשי");
+  expect(save).not.toHaveBeenCalled();
+});
+
+test("a dialog takes the keyboard, asks before losing changes, and gives the focus back", async () => {
+  const { user } = setup([loan("רכב")]);
+  const opener = screen.getByRole("button", { name: "הלוואה חדשה" });
+  await user.click(opener);
+  expect(document.activeElement).toBe(screen.getByRole("dialog"));
+  await user.type(screen.getByLabelText("שם ההלוואה"), "א");
+  const ask = vi.spyOn(window, "confirm").mockReturnValue(false);
+  await user.keyboard("{Escape}");
+  expect(ask).toHaveBeenCalled();
+  expect(screen.queryByRole("dialog")).toBeTruthy();
+  ask.mockReturnValue(true);
+  await user.click(screen.getByRole("button", { name: "סגור" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(opener);
+});
+
+test("a change made elsewhere is not overwritten", async () => {
+  const save = vi.fn(async (_: Loan[]) => { throw new ApiError("ההלוואות השתנו בינתיים", 409); });
+  const { user } = setup([], save as never);
+  await addLoan(user, "שלי");
+  expect((await screen.findByRole("alert")).textContent).toContain("כדי לא למחוק");
+  expect(screen.getByRole("button", { name: "טען את הנתונים העדכניים" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "נסה לשמור שוב" })).toBeNull();
+});
+
+test("next month's file updates the loan that is already here", async () => {
+  const { save, user } = setup([loan("רכב", { notes: "שלי" }), loan("אחרת")]);
+  await openFile(user, `רכב\n${H}\n${track(12000, [6, 6, 5, 5, 5, 7])}\n`);
+  await user.click(await screen.findByRole("button", { name: "המשך לבדיקה" }));
+  expect((screen.getByLabelText("מה לעשות עם רכב") as HTMLSelectElement).value).toBe("רכב");
+  await user.click(screen.getByRole("button", { name: /ייבא הלוואה אחת/ }));
+  await waitFor(() => expect(save).toHaveBeenCalled());
+  const saved = save.mock.calls[0][0];
+  expect(saved.map((l) => l.id)).toEqual(["רכב", "אחרת"]);
+  expect(saved[0]).toMatchObject({ useSchedule: true, currentBalance: 12000, notes: "שלי" });
+});
+
+test("a new balance after an extra payment keeps the bank's changing rates", async () => {
+  const { save, user } = setup([]);
+  await openFile(user, `פריים\n${H}\n${track(12000, [6, 6, 5, 5, 5, 7])}\n`);
+  await user.click(await screen.findByRole("button", { name: "המשך לבדיקה" }));
+  await user.click(screen.getByRole("button", { name: /ייבא הלוואה אחת/ }));
+  await user.click(screen.getByRole("button", { name: /עריכה של פריים/ }));
+  const balance = screen.getByLabelText("יתרה נוכחית (₪)");
+  await user.clear(balance);
+  await user.type(balance, "7000");
+  await user.click(screen.getByRole("button", { name: "שמור שינויים" }));
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+  expect(save.mock.calls[1][0][0]).toMatchObject({ useSchedule: true, currentBalance: 7000, ownBalance: 7000 });
+});
+
+test("an emptied field is not saved as zero", async () => {
+  const { save, user } = setup([loan("רכב")]);
+  await user.click(screen.getByRole("button", { name: "הלוואות" }));
+  await user.click(screen.getByText("רכב"));
+  const dialog = screen.getByRole("dialog");
+  await user.clear(within(dialog).getByLabelText("יתרה (₪)"));
+  await user.click(within(dialog).getByRole("button", { name: "שמור שינויים" }));
+  expect(within(dialog).getByRole("alert").textContent).toContain("היתרה");
+  expect(save).not.toHaveBeenCalled();
+});
+
+test("a second file without a title is a new loan, and a missing rate has to be typed", async () => {
+  const { save, user } = setup([loan("הלוואה מיובאת")]);
+  await openFile(user, `${H}\n${track(12000, [6, 6, 5, 5, 5, 7])}\n`);
+  await user.click(await screen.findByRole("button", { name: "המשך לבדיקה" }));
+  await user.click(screen.getByRole("button", { name: /ייבא הלוואה אחת/ }));
+  await waitFor(() => expect(save.mock.calls[0][0]).toHaveLength(2));
+  await openFile(user, "הלוואה,יתרה,ריבית,תשלום חודשי\nרכב,40000,פריים + 1.5%,900\nאחרת,1000,5%,50\n");
+  await user.click(await screen.findByRole("button", { name: "המשך לבדיקה" }));
+  const button = screen.getByRole("button", { name: "ייבא 2 הלוואות" }) as HTMLButtonElement;
+  expect(screen.getByRole("alert").textContent).toContain("רכב: ריבית שנתית");
+  expect(button.disabled).toBe(true);
+  await user.type(screen.getAllByLabelText(/ריבית שנתית/)[0], "7.5");
+  expect(button.disabled).toBe(false);
+  await user.click(button);
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+  expect(save.mock.calls[1][0][2]).toMatchObject({ name: "רכב", annualInterestRate: 7.5 });
 });

@@ -74,6 +74,20 @@ assert.equal((await user("/api/loans", { method: "PUT", body: [], origin: null }
 assert.match((await user("/")).text, /currentBalance\\?":5/);
 step("bad data and requests from other sites change nothing");
 
+const put = (c, loans, version) => c("/api/loans", { method: "PUT", body: { loans, version } });
+const seen = (r) => r.text.match(/version\\?":\\?"(\d+)/)[1];
+const v1 = seen(await user("/"));
+const first = await put(user, [loan("a", { currentBalance: 6, balanceDate: "2026-12-01", ownBalance: 6 })], v1);
+assert.equal(first.status, 200);
+assert.equal((await put(user, [loan("b")], v1)).status, 409);
+assert.equal((await put(user, [loan("b")], "")).status, 409);
+// The answer to the first save got lost and the browser tries again: that is no conflict.
+assert.equal((await put(user, [loan("a", { currentBalance: 6, balanceDate: "2026-12-01", ownBalance: 6 })], v1)).json.version, first.json.version);
+assert.match((await user("/")).text, /currentBalance\\?":6/);
+assert.equal(seen(await user("/")), first.json.version);
+assert.equal((await put(user, [loan("a"), loan("b", { currentBalance: 5 })], first.json.version)).status, 200);
+step("a second window can't overwrite what was saved after it opened");
+
 assert.equal((await user("/api/admin/users")).status, 403);
 assert.equal((await user("/api/admin/action", { method: "POST", body: { action: "create_user", email: "y@example.com" } })).status, 403);
 assert.equal((await user("/admin")).status, 307);
@@ -93,10 +107,14 @@ assert.equal((await act({ action: "delete_user", userId: me.id })).status, 400);
 const made = await act({ action: "create_user", email: "New@Example.com" });
 assert.match(made.json.link, /\/set-password#.{20,}/);
 assert.equal((await act({ action: "create_user", email: "new@example.com" })).status, 409);
+const newer = await act({ action: "password_link", userId: (await admin("/api/admin/users")).json.users.find((u) => u.email === "new@example.com").id });
+const choose = (link) => guest("/api/auth/reset-password", { method: "POST", body: { newPassword: PASSWORD, token: token(link) } });
+assert.ok((await choose(made.json.link)).status >= 400);
+assert.equal((await choose(newer.json.link)).status, 200);
 const madeId = (await admin("/api/admin/users")).json.users.find((u) => u.email === "new@example.com").id;
 assert.equal((await act({ action: "update_email", userId: madeId, email: process.env.USER_EMAIL })).status, 409);
 assert.equal((await act({ action: "delete_user", userId: madeId })).status, 200);
-step("the admin can see, edit, create and delete users");
+step("the admin can see, edit, create and delete users, and only the newest password link works");
 
 assert.equal((await user("/api/ai-pdf-extract", { method: "POST", body: { data: "dGVzdA==", mediaType: "application/pdf" } })).json.error, "NO_API_KEY");
 assert.deepEqual((await user("/api/ai-mapping", { method: "POST", body: { headers: ["a"], sampleRows: [["1"]] } })).json.mapping, {});

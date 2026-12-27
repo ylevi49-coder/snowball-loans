@@ -1,46 +1,26 @@
 import type { Loan } from "@/types";
-import { dueIn, termsOf } from "./schedule";
+import { monthlyShare } from "./schedule";
+import { runBaselineSimulation } from "./snowballEngine";
 
-export function calcMonthlyInterest(balance: number, annualRate: number): number {
-  return (balance * annualRate) / 100 / 12;
+export const NEVER = 9999;
+
+/** One loan paid alone to the end, by the same calculation as the plan. null when it never ends at this payment. */
+export function payAlone(loan: Loan, start?: string): { months: number; interest: number } | null {
+  if (loan.currentBalance <= 0) return { months: 0, interest: 0 };
+  const plan = runBaselineSimulation([{ ...loan, status: "active" }], start);
+  return plan.unpaidLoans.length > 0 ? null : { months: plan.totalMonths, interest: plan.loanResults[0].totalInterest };
 }
 
-export const MAX_MONTHS = 600;
-export const NEVER = 999;
-
-/** Pays one loan alone to the end. finished is false when the payment does not cover the interest. */
-function payAlone(loan: Loan): { months: number; interest: number; finished: boolean } {
-  const terms = termsOf(loan);
-  let balance = loan.currentBalance;
-  let interest = 0;
-  let months = 0;
-  while (balance > 0.005 && months < MAX_MONTHS) {
-    const t = terms(months + 1);
-    const due = dueIn(t, balance);
-    // With a fixed payment that doesn't cover the interest it never ends. A bank table can have such months.
-    if (due.own <= due.interest && !loan.useSchedule) return { months: 0, interest: 0, finished: false };
-    interest += due.interest;
-    balance = balance + due.interest - due.own;
-    months++;
-  }
-  return { months, interest, finished: balance <= 0.005 };
-}
-
-export function calcRemainingMonths(loan: Loan): number {
-  const r = payAlone(loan);
-  return r.finished ? r.months : NEVER;
-}
+export const calcRemainingMonths = (loan: Loan, start?: string): number => payAlone(loan, start)?.months ?? NEVER;
 
 /** Interest still to be paid, or null when the loan never ends at this payment. */
-export function calcTotalInterest(loan: Loan): number | null {
-  const r = payAlone(loan);
-  return r.finished ? r.interest : null;
-}
+export const calcTotalInterest = (loan: Loan): number | null => payAlone(loan)?.interest ?? null;
 
+/** Everything that is still owed. A loan in grace or frozen is a debt too. */
 export function totalDebt(loans: Loan[]): number {
-  return loans.filter((l) => l.status === "active").reduce((s, l) => s + l.currentBalance, 0);
+  return loans.filter((l) => l.status !== "paid").reduce((s, l) => s + l.currentBalance, 0);
 }
 
 export function totalMonthlyPayment(loans: Loan[]): number {
-  return loans.filter((l) => l.status === "active").reduce((s, l) => s + l.monthlyPayment, 0);
+  return loans.filter((l) => l.status === "active" && l.currentBalance > 0).reduce((s, l) => s + monthlyShare(l), 0);
 }

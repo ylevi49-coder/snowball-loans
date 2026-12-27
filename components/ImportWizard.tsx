@@ -1,13 +1,14 @@
 "use client";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, FileSpreadsheet, FileText, Image as ImageIcon, Loader2, Upload } from "lucide-react";
 import type { Loan } from "@/types";
 import {
-  buildLoans, guessMapping, isUnderstood, loansFromDocument, parseFile,
+  GENERIC_NAME, buildLoans, guessMapping, isUnderstood, loansFromDocument, parseFile,
   type DocumentAnswer, type Field, type FoundLoan, type ImportResult, type Mapping, type ParsedFile,
 } from "@/lib/importEngine";
 import { rateChanges } from "@/lib/schedule";
-import { formatCurrency, formatDate, today } from "@/lib/utils";
+import { MAX_LOANS, loanProblem } from "@/lib/schemas";
+import { count, formatCurrency, formatDate, today } from "@/lib/utils";
 import { sendJson } from "@/lib/clientApi";
 import { Modal } from "./ui/modal";
 import { Button } from "./ui/button";
@@ -41,11 +42,15 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
-type Item = FoundLoan & { selected: boolean; open: boolean };
+/** replaces: id of a loan that is already here and gets the new numbers. */
+type Item = FoundLoan & { selected: boolean; open: boolean; replaces: string };
 
-interface Props { open: boolean; onClose: () => void; onImport: (loans: Loan[]) => void }
+interface Props { open: boolean; existing: Loan[]; onClose: () => void; onImport: (loans: Loan[]) => void }
 
-export function ImportWizard({ open, onClose, onImport }: Props) {
+const plain = (s: string | undefined) => (s ?? "").replace(/\s+/g, " ").trim();
+const NUMBERS = [["currentBalance", "יתרה היום (₪)"], ["annualInterestRate", "ריבית שנתית (%)"], ["monthlyPayment", "תשלום חודשי (₪)"]] as const;
+
+export function ImportWizard({ open, existing, onClose, onImport }: Props) {
   const [file, setFile] = useState<ParsedFile | null>(null);
   const [mappings, setMappings] = useState<Mapping[]>([]);
   const [items, setItems] = useState<Item[] | null>(null);
@@ -55,7 +60,9 @@ export function ImportWizard({ open, onClose, onImport }: Props) {
   const [error, setError] = useState("");
   const [dragging, setDragging] = useState(false);
 
-  const reset = () => { setFile(null); setMappings([]); setItems(null); setUnread([]); setAccepted(false); setLoading(""); setError(""); };
+  /** Closing the dialog or choosing another file makes an answer that is still on its way worthless. */
+  const turn = useRef(0);
+  const reset = () => { turn.current++; setFile(null); setMappings([]); setItems(null); setUnread([]); setAccepted(false); setLoading(""); setError(""); };
   const close = () => { reset(); onClose(); };
 
   const preview = (result: ImportResult) => {
@@ -66,10 +73,10 @@ export function ImportWizard({ open, onClose, onImport }: Props) {
     setError("");
     setAccepted(false);
     setUnread(result.unread);
-    setItems(result.loans.map((l) => ({ ...l, selected: true, open: false })));
+    setItems(result.loans.map((l) => ({ ...l, selected: true, open: false, replaces: (plain(l.loan.name).startsWith(GENERIC_NAME) ? undefined : existing.find((e) => plain(e.name) === plain(l.loan.name)))?.id ?? "" })));
   };
 
-  const readSheet = async (f: File) => {
+  const readSheet = async (f: File, live: () => boolean) => {
     setLoading("קורא את כל הטבלאות בקובץ");
     const parsed = await parseFile(f);
     const guesses = parsed.tables.map(guessMapping);
@@ -86,34 +93,38 @@ export function ImportWizard({ open, onClose, onImport }: Props) {
         }
       } catch { /* matched by hand on the next screen */ }
     }
+    if (!live()) return;
     setFile(parsed);
     setMappings(guesses);
   };
 
-  const readDocument = async (f: File, mediaType: string) => {
+  const readDocument = async (f: File, mediaType: string, live: () => boolean) => {
     if (f.size > MAX_AI_FILE) throw new Error("הקובץ גדול מדי. אפשר להעלות עד 10 מגה");
     setLoading("קורא את המסמך. לוח תשלומים ארוך יכול לקחת כמה דקות");
     const data = await fileToBase64(f);
-    preview(loansFromDocument((await sendJson("/api/ai-pdf-extract", "POST", { data, mediaType })) as unknown as DocumentAnswer));
+    const answer = await sendJson("/api/ai-pdf-extract", "POST", { data, mediaType });
+    if (live()) preview(loansFromDocument(answer as unknown as DocumentAnswer));
   };
 
   const handleFile = async (f: File | undefined) => {
-    if (!f) return;
+    if (!f || loading) return;
     reset();
+    const mine = turn.current;
+    const live = () => turn.current === mine;
     const ext = f.name.toLowerCase().slice(f.name.lastIndexOf("."));
     try {
-      if (SHEET_EXTS.includes(ext)) await readSheet(f);
-      else if (AI_TYPES[ext]) await readDocument(f, AI_TYPES[ext]);
+      if (SHEET_EXTS.includes(ext)) await readSheet(f, live);
+      else if (AI_TYPES[ext]) await readDocument(f, AI_TYPES[ext], live);
       else throw new Error("סוג הקובץ הזה לא נתמך. אפשר xlsx, ‏xls, ‏csv, ‏PDF או תמונה");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "שגיאה לא ידועה");
+      if (live()) setError(err instanceof Error ? err.message : "שגיאה לא ידועה");
     }
-    setLoading("");
+    if (live()) setLoading("");
   };
 
-  /** Tables with the same columns are matched together. */
+  /** Tables with the same columns, understood in the same way, are matched together. */
   const groups = file ? file.tables.reduce<{ key: string; at: number[] }[]>((out, t, i) => {
-    const key = t.headers.join("|");
+    const key = `${t.headers.join("|")} ${JSON.stringify(Object.entries(mappings[i]).sort())}`;
     const g = out.find((x) => x.key === key);
     if (g) g.at.push(i); else out.push({ key, at: [i] });
     return out;
@@ -129,28 +140,40 @@ export function ImportWizard({ open, onClose, onImport }: Props) {
   const update = (i: number, change: Partial<Item>) => setItems((all) => all!.map((x, k) => (k === i ? { ...x, ...change } : x)));
 
   const chosen = items?.filter((x) => x.selected) ?? [];
+  const without = chosen.flatMap((x) => (x.loan.useSchedule || x.loan.status === "paid" ? [] : NUMBERS.filter(([key]) => x.loan[key] === undefined).map(([, label]) => `${x.loan.name}: ${label.replace(/ \(.*/, "")}`)));
+  const twice = chosen.some((x, i) => x.replaces && chosen.findIndex((y) => y.replaces === x.replaces) !== i);
+  const tooMany = existing.length + chosen.filter((x) => !x.replaces).length > MAX_LOANS;
+  const totals = { balance: chosen.reduce((s, x) => s + (x.loan.currentBalance ?? 0), 0), payment: chosen.filter((x) => x.loan.status !== "paid").reduce((s, x) => s + (x.loan.monthlyPayment ?? 0), 0) };
   const problems = unread.length > 0 || chosen.some((x) => x.warnings.length > 0);
 
   const importNow = () => {
-    onImport(chosen.map(({ loan: l }, i): Loan => ({
-      ...l,
-      id: crypto.randomUUID(),
-      name: l.name?.trim() || `הלוואה ${i + 1}`,
-      originalAmount: l.originalAmount ?? l.currentBalance ?? 0,
-      currentBalance: Math.max(0, l.currentBalance ?? 0),
-      annualInterestRate: Math.min(100, Math.max(0, l.annualInterestRate ?? 0)),
-      monthlyPayment: Math.max(0, l.monthlyPayment ?? 0),
-      status: l.status ?? "active",
-      priority: i,
-      startDate: l.startDate || today(),
-      notes: l.notes ?? "",
-    })));
+    const limit = (n: number | undefined, max: number) => Math.min(max, Math.max(0, n ?? 0));
+    const loans = chosen.map(({ loan: l, replaces }, i): Loan => {
+      const old = existing.find((e) => e.id === replaces);
+      return {
+        ...l,
+        id: old?.id ?? crypto.randomUUID(),
+        name: (l.name?.trim() || `הלוואה ${i + 1}`).slice(0, 200),
+        originalAmount: limit(l.importedSchedule || !old ? l.originalAmount ?? l.currentBalance : old.originalAmount, 1e10),
+        currentBalance: limit(l.currentBalance, 1e10),
+        annualInterestRate: limit(l.annualInterestRate, 100),
+        monthlyPayment: limit(l.monthlyPayment, 1e10),
+        status: l.status ?? old?.status ?? "active",
+        priority: old?.priority ?? i,
+        startDate: l.startDate || old?.startDate || today(),
+        notes: (l.notes || old?.notes || "").slice(0, 2000),
+        balanceDate: l.useSchedule ? undefined : today(),
+      };
+    });
+    const bad = loans.find((l) => loanProblem(l));
+    if (bad) { setError(`${bad.name}: ${loanProblem(bad)}`); return; }
+    onImport(loans);
     close();
   };
 
   return (
-    <Modal open={open} onClose={close} title="ייבוא הלוואות" size="2xl">
-      <div className="p-6 space-y-4">
+    <Modal open={open} onClose={close} title="ייבוא הלוואות" size="2xl" unsaved={file !== null || items !== null || loading !== ""}>
+      <div className="p-4 sm:p-6 space-y-4">
         {!file && !items && (
           <label
             className={`block border-2 border-dashed rounded-2xl p-10 text-center cursor-pointer transition-colors ${dragging ? "border-blue-400 bg-blue-50" : "border-slate-300 hover:border-blue-300 hover:bg-slate-50"}`}
@@ -181,35 +204,31 @@ export function ImportWizard({ open, onClose, onImport }: Props) {
 
         {file && !items && (
           <>
-            <p className="text-sm text-slate-600">נמצאו <strong>{file.tables.length}</strong> טבלאות. כדאי לוודא שכל עמודה הותאמה נכון.</p>
+            <p className="text-sm text-slate-600">{file.tables.length === 1 ? "נמצאה טבלה אחת." : <>נמצאו <strong>{file.tables.length}</strong> טבלאות.</>} כדאי לוודא שכל עמודה הותאמה נכון.</p>
             {groups.map((g) => {
               const table = file.tables[g.at[0]];
               const m = mappings[g.at[0]];
               const ok = isUnderstood(table, m);
               return (
-                <section key={g.key} className="rounded-xl border border-slate-200 overflow-hidden">
+                <section key={g.at[0]} className="rounded-xl border border-slate-200 overflow-hidden">
                   <header className="bg-slate-50 px-3 py-2 text-sm">
                     {g.at.map((i) => (
-                      <p key={i} className="text-slate-700"><strong>{file.tables[i].title || "טבלה בלי שם"}</strong>: {file.tables[i].rows.length} שורות <span className="text-slate-400 text-xs">({file.tables[i].where})</span></p>
+                      <p key={i} className="text-slate-700"><strong>{file.tables[i].title || "טבלה בלי שם"}</strong>: {count(file.tables[i].rows.length, "שורה אחת", "שורות")} <span className="text-slate-500 text-xs">({file.tables[i].where})</span></p>
                     ))}
                     {!ok && <p className="text-amber-700 font-medium mt-1">הטבלה עוד לא מובנת. צריך לפחות יתרה, או תאריך עם קרן או ריבית.</p>}
                   </header>
-                  <div className="overflow-x-auto">
-                    <table className="w-full rtl-table text-sm">
-                      <tbody className="divide-y divide-slate-100">
-                        {table.headers.map((header, c) => {
-                          const field = (Object.keys(m) as Field[]).find((k) => m[k] === c) ?? "";
-                          return (
-                            <tr key={c}>
-                              <td className="px-3 py-2 font-medium text-slate-700">{header}</td>
-                              <td className="px-3 py-2 text-slate-500 text-xs max-w-xs truncate">{table.rows.map((r) => r[c]).filter(Boolean).slice(0, 3).join(" | ") || "ריק"}</td>
-                              <td className="px-3 py-2 w-56"><Select aria-label={header} options={FIELD_OPTIONS} value={field} onChange={(e) => setField(g.at, c, e.target.value as Field | "")} /></td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
+                  <ul className="divide-y divide-slate-100 text-sm">
+                    {table.headers.map((header, c) => {
+                      const field = (Object.keys(m) as Field[]).find((k) => m[k] === c) ?? "";
+                      return (
+                        <li key={c} className="px-3 py-2 grid gap-1 sm:grid-cols-[1fr_1fr_14rem] sm:items-center sm:gap-3">
+                          <span className="font-medium text-slate-700">{header}</span>
+                          <span className="text-slate-500 text-xs truncate">{table.rows.map((r) => r[c]).filter(Boolean).slice(0, 3).join(" | ") || "ריק"}</span>
+                          <Select aria-label={header} options={FIELD_OPTIONS} value={field} onChange={(e) => setField(g.at, c, e.target.value as Field | "")} />
+                        </li>
+                      );
+                    })}
+                  </ul>
                 </section>
               );
             })}
@@ -228,7 +247,7 @@ export function ImportWizard({ open, onClose, onImport }: Props) {
                 <ul className="list-disc list-inside space-y-1">{unread.map((u, i) => <li key={i}>{u.where}: {u.text}</li>)}</ul>
               </div>
             )}
-            <p className="text-sm text-slate-600">נקראו <strong>{items.length}</strong> הלוואות. כדאי להשוות מול הקובץ לפני שמכניסים.</p>
+            <p className="text-sm text-slate-600">{items.length === 1 ? "נקראה הלוואה אחת." : <>נקראו <strong>{items.length}</strong> הלוואות.</>} כדאי להשוות מול הקובץ לפני שמכניסים.</p>
             {items.map((x, i) => {
               const rows = x.loan.importedSchedule;
               const changes = rows ? rateChanges(rows) : [];
@@ -239,13 +258,35 @@ export function ImportWizard({ open, onClose, onImport }: Props) {
                     <input value={x.loan.name ?? ""} aria-label="שם ההלוואה" maxLength={200} onChange={(e) => update(i, { loan: { ...x.loan, name: e.target.value } })}
                       className="flex-1 min-w-0 border border-slate-200 rounded-lg px-2 py-1 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-blue-400" />
                   </div>
-                  <p className="text-sm text-slate-600 mt-2">
-                    יתרה היום {formatCurrency(x.loan.currentBalance ?? 0)}, ריבית {(x.loan.annualInterestRate ?? 0).toFixed(2)}%, תשלום {formatCurrency(x.loan.monthlyPayment ?? 0)}
-                  </p>
+                  {existing.length > 0 && (
+                    <label className="flex flex-wrap items-center gap-2 text-sm text-slate-600 mt-2">
+                      מה לעשות איתה
+                      <select value={x.replaces} aria-label={`מה לעשות עם ${x.loan.name}`} onChange={(e) => update(i, { replaces: e.target.value })} className="border border-slate-300 rounded-lg px-2 py-1 bg-white max-w-full">
+                        <option value="">להוסיף כהלוואה חדשה</option>
+                        {existing.map((e) => <option key={e.id} value={e.id}>לעדכן את {e.name}</option>)}
+                      </select>
+                    </label>
+                  )}
+                  {x.loan.useSchedule ? (
+                    <p className="text-sm text-slate-600 mt-2">
+                      יתרה היום {formatCurrency(x.loan.currentBalance ?? 0)}, ריבית {(x.loan.annualInterestRate ?? 0).toFixed(2)}%, תשלום {formatCurrency(x.loan.monthlyPayment ?? 0)}
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mt-2">
+                      {NUMBERS.map(([key, label]) => (
+                        <label key={key} className="text-xs text-slate-600">
+                          {label}{x.loan[key] === undefined && x.notes?.[key] && <span className="block text-amber-800">{x.notes[key]}</span>}
+                          <input type="number" min={0} step="any" inputMode="decimal" value={x.loan[key] ?? ""} aria-invalid={x.loan[key] === undefined}
+                            onChange={(e) => update(i, { loan: { ...x.loan, [key]: e.target.value === "" ? undefined : Number(e.target.value) } })}
+                            className="mt-0.5 w-full border border-slate-300 rounded-lg px-2 py-1 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500" />
+                        </label>
+                      ))}
+                    </div>
+                  )}
                   {rows && (
                     <p className="text-sm text-slate-600">
-                      {rows.length} תשלומים{rows[0].date && rows[rows.length - 1].date ? `, מ${formatDate(rows[0].date)} עד ${formatDate(rows[rows.length - 1].date!)}` : ""}.
-                      {x.loan.rateType === "variable" && ` ריבית משתנה, בין ${x.loan.rateMin!.toFixed(2)}% ל-${x.loan.rateMax!.toFixed(2)}%${changes.length <= 12 ? ` (${changes.length} שינויים)` : ""}.`}
+                      {count(rows.length, "תשלום אחד", "תשלומים")}{rows[0].date && rows[rows.length - 1].date ? `, מ${formatDate(rows[0].date)} עד ${formatDate(rows[rows.length - 1].date!)}` : ""}.
+                      {x.loan.rateType === "variable" && ` ריבית משתנה, בין ${x.loan.rateMin!.toFixed(2)}% ל-${x.loan.rateMax!.toFixed(2)}%${changes.length <= 12 ? ` (${count(changes.length, "שינוי אחד", "שינויים")})` : ""}.`}
                     </p>
                   )}
                   {x.warnings.length > 0 && (
@@ -260,6 +301,10 @@ export function ImportWizard({ open, onClose, onImport }: Props) {
                 </section>
               );
             })}
+            <p className="text-sm text-slate-700 bg-slate-50 rounded-xl px-4 py-3">סך היתרות <strong>{formatCurrency(totals.balance)}</strong>, סך התשלומים החודשיים <strong>{formatCurrency(totals.payment)}</strong>. כדאי להשוות למה שכתוב אצל הבנק.</p>
+            {without.length > 0 && <p role="alert" className="text-sm text-red-700">חסר בקובץ, וצריך להקליד: {without.join(", ")}. אפשר גם להוריד את הסימון מההלוואה.</p>}
+            {twice && <p role="alert" className="text-sm text-red-700">שתי הלוואות מהקובץ מעדכנות את אותה הלוואה. צריך לבחור לאחת מהן משהו אחר.</p>}
+            {tooMany && <p role="alert" className="text-sm text-red-700">אפשר לשמור עד {MAX_LOANS} הלוואות, וכאן יהיו יותר. אם זה לוח תשלומים של הלוואה אחת, התאריכים בקובץ לא נקראו נכון.</p>}
             {problems && (
               <label className="flex items-start gap-2 text-sm text-slate-700">
                 <input type="checkbox" checked={accepted} onChange={(e) => setAccepted(e.target.checked)} className="mt-0.5" />
@@ -268,8 +313,8 @@ export function ImportWizard({ open, onClose, onImport }: Props) {
             )}
             <div className="flex flex-wrap justify-between gap-2 pt-2">
               <Button variant="secondary" onClick={() => (file ? setItems(null) : reset())}>חזור</Button>
-              <Button variant="success" disabled={chosen.length === 0 || (problems && !accepted)} onClick={importNow}>
-                <CheckCircle2 size={14} />ייבא {chosen.length} הלוואות
+              <Button variant="success" disabled={chosen.length === 0 || without.length > 0 || twice || tooMany || (problems && !accepted)} onClick={importNow}>
+                <CheckCircle2 size={14} />ייבא {count(chosen.length, "הלוואה אחת", "הלוואות")}
               </Button>
             </div>
           </>

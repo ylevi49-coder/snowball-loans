@@ -1,11 +1,14 @@
 "use client";
 import { LogOut, Shield } from "lucide-react";
+import { useRef } from "react";
 import type { Loan } from "@/types";
 import { sendJson } from "@/lib/clientApi";
+import { KeepSignedIn } from "./KeepSignedIn";
 import { LoanWorkspace } from "./LoanWorkspace";
 import { Button } from "./ui/button";
 
-export function MyWorkspace({ email, isAdmin, initialLoans }: { email: string; isAdmin: boolean; initialLoans: Loan[] }) {
+export function MyWorkspace({ email, isAdmin, initialLoans, version }: { email: string; isAdmin: boolean; initialLoans: Loan[]; version: string }) {
+  const saved = useRef(version);
   const signOut = async () => {
     try {
       await sendJson("/api/auth/sign-out", "POST", {});
@@ -15,11 +18,14 @@ export function MyWorkspace({ email, isAdmin, initialLoans }: { email: string; i
     }
   };
   return (
+    <>
+    <KeepSignedIn />
     <LoanWorkspace
       initialLoans={initialLoans}
       subtitle="מחשבון פירעון הלוואות"
       exportName="הלוואות"
-      save={async (loans) => { await sendJson("/api/loans", "PUT", loans); }}
+      memoryKey="snowball:plan"
+      save={async (loans) => { saved.current = String((await sendJson("/api/loans", "PUT", { loans, version: saved.current })).version); }}
       headerExtra={
         <>
           {isAdmin && (
@@ -31,5 +37,6 @@ export function MyWorkspace({ email, isAdmin, initialLoans }: { email: string; i
         </>
       }
     />
+    </>
   );
 }

@@ -1,5 +1,6 @@
 import type { ImportedPaymentRow, Loan } from "@/types";
-import { today } from "./utils";
+import { openingBalance } from "./schedule";
+import { count, periodsApart, today } from "./utils";
 
 export type Cell = string | number | boolean | Date | null | undefined;
 
@@ -22,7 +23,8 @@ export interface SourceTable {
 export interface Unread { where: string; text: string }
 export interface ParsedFile { tables: SourceTable[]; unread: Unread[] }
 
-export interface FoundLoan { loan: Partial<Loan>; source: string; warnings: string[] }
+/** notes say what is written in the file in place of a number that is missing. A missing number is never 0. */
+export interface FoundLoan { loan: Partial<Loan>; source: string; warnings: string[]; notes?: Partial<Record<"currentBalance" | "annualInterestRate" | "monthlyPayment", string>> }
 export interface ImportResult { loans: FoundLoan[]; unread: Unread[] }
 
 /* ───────────── Reading cells ───────────── */
@@ -34,35 +36,74 @@ function cellText(c: Cell): string {
   // Excel dates arrive as UTC midnight.
   if (c instanceof Date) return `${c.getUTCFullYear()}-${pad(c.getUTCMonth() + 1)}-${pad(c.getUTCDate())}`;
   if (typeof c === "number") return String(Math.round(c * 1e8) / 1e8);
-  return String(c).replace(/[\u200e\u200f\u202a-\u202e]/g, "").replace(/\s+/g, " ").trim();
+  const text = String(c).replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").replace(/[\u2212\u2013](?=\s*[\d₪])/g, "-").replace(/\s+/g, " ").trim();
+  return /^[-\u2013\u2014\u2212]+$/.test(text) ? "" : text; // a dash is an empty cell
 }
 
 /** A whole cell that is a number: 1,234.50  ₪900  (12.5)  12.5-  4.5%. Text with a number inside is not one. */
 export function parseNum(raw: string | undefined): number | null {
-  const t = (raw ?? "").replace(/[,\s₪$€£]|ש"ח|ש''ח/g, "").replace(/%$/, "");
+  const t = (raw ?? "").replace(/[,\s₪$€£]|ש(?:["״׳']|'')?ח|NIS|ILS/g, "").replace(/%$/, "");
   const m = t.match(/^(\()?([-+]?)(\d+(?:\.\d*)?|\.\d+)(-)?(\))?$/);
   if (!m) return null;
   const n = parseFloat(m[3]);
   return m[1] || m[2] === "-" || m[4] ? -n : n;
 }
 
-/** Reads 2026-05-31, 31/05/2026, 31.5.26, 05/2026 and similar (day first). Returns YYYY-MM-DD or null. */
+const MONTHS = ["ינואר", "פברואר", "מרץ", "אפריל", "מאי", "יוני", "יולי", "אוגוסט", "ספטמבר", "אוקטובר", "נובמבר", "דצמבר"];
+const MONTH_NAME = new RegExp(`^(?:(\\d{1,2})[\\s.]*)?[בל]?(${MONTHS.join("|")}|מרס|${MONTHS.map((m) => m.slice(0, 3)).join("|")})['׳]?[\\s,./-]*(\\d{4}|\\d{2})$`);
+
+/** Reads 2026-05-31, 31/05/2026, 31.5.26, 05/2026, 05/26, מאי 2026 and similar (day first). Returns YYYY-MM-DD or null. */
 export function parseDate(raw: string | undefined): string | null {
-  const t = (raw ?? "").trim();
-  const iso = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  const t = (raw ?? "").trim().replace(/[ T]\d{1,2}:\d{2}(:\d{2})?(\.\d+)?Z?$/, "");
+  const iso = t.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
   const local = t.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4}|\d{2})$/);
-  const month = t.match(/^(\d{1,2})[./-](\d{4})$/);
-  const [y, m, d] = (iso ? [iso[1], iso[2], iso[3]] : local ? [local[3], local[2], local[1]] : month ? [month[2], month[1], "1"] : [0, 0, 0]).map(Number);
+  const month = t.match(/^(\d{1,2})[./-](\d{4}|\d{2})$/);
+  const word = t.match(MONTH_NAME);
+  const [y, m, d] = (
+    iso ? [iso[1], iso[2], iso[3]]
+    : local ? [local[3], local[2], local[1]]
+    : month && !/^\d+\.\d+$/.test(month[2].length === 2 ? t : "") ? [month[2], month[1], "1"]
+    : word ? [word[3], word[2] === "מרס" ? 3 : MONTHS.findIndex((n) => n.startsWith(word[2].slice(0, 3))) + 1, word[1] ?? 1]
+    : [0, 0, 0]
+  ).map(Number);
   const year = y > 0 && y < 100 ? 2000 + y : y;
   if (!year || m < 1 || m > 12 || d < 1 || d > 31) return null;
   return `${year}-${pad(m)}-${pad(d)}`;
 }
 
-/** A yearly rate in percent. Excel keeps 4.5% as 0.045, but a cell that says "0.5%" already is in percent. */
-export function parseRate(raw: string | undefined): number | null {
-  const v = parseNum(raw);
-  if (v === null) return null;
-  return v > 0 && v < 0.3 && !raw!.includes("%") ? Math.round(v * 1e6) / 1e4 : v;
+/** Inside a date column a bare number can be Excel's own count of days since 1900. */
+function dateCell(raw: string | undefined): string | null {
+  const days = /^\d{5}(\.\d+)?$/.test(raw ?? "") ? Math.floor(Number(raw)) : 0;
+  return days >= 25000 && days <= 80000 ? new Date(Date.UTC(1899, 11, 30 + days)).toISOString().slice(0, 10) : parseDate(raw);
+}
+
+const middle = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+
+/**
+ * How to read a column of yearly rates. Excel keeps 4.5% as 0.045, but a column with 0.2 and 4.5 already is in percent,
+ * so the whole column decides. When the interest itself is known, it decides.
+ */
+function rateReader(table: Pick<SourceTable, "headers" | "rows">, m: Mapping): (raw: string | undefined) => number | undefined {
+  const at = m.annualInterestRate;
+  if (at === undefined) return () => undefined;
+  // A cell that says 4.5% already is in percent.
+  const values = table.rows.map((r) => r[at]).filter((c) => c && !c.includes("%")).map(parseNum).filter((v): v is number => v !== null && v !== 0);
+  let share = values.length > 0 && values.every((v) => Math.abs(v) < 0.3);
+  if (share && m.monthlyInterestAmount !== undefined && m.currentBalance !== undefined && m.paymentDate !== undefined) {
+    const real = table.rows.slice(1).flatMap((r, i) => {
+      const open = parseNum(table.rows[i][m.currentBalance!]);
+      const interest = parseNum(r[m.monthlyInterestAmount!]);
+      return open && open > 100 && interest !== null ? [(interest / open) * 1200] : [];
+    });
+    if (real.length > 0) share = Math.abs(middle(values) * 100 - middle(real)) < Math.abs(middle(values) - middle(real));
+  }
+  const compounded = /מתואמ|אפקטיבי/.test(table.headers[at] ?? "") && m.paymentDate === undefined;
+  return (raw) => {
+    const v = parseNum(raw);
+    if (v === null) return undefined;
+    const percent = share && !raw!.includes("%") ? Math.round(v * 1e6) / 1e4 : v;
+    return compounded ? Math.round(((1 + percent / 100) ** (1 / 12) - 1) * 1200 * 1000) / 1000 : percent;
+  };
 }
 
 /** Splits CSV text into rows. Handles quotes, line breaks inside quotes, and , ; or tab as separator. */
@@ -93,6 +134,8 @@ export function parseCsv(text: string): string[][] {
 
 /** Hebrew files from older programs are saved as windows-1255 and not UTF-8. */
 function decodeText(buffer: ArrayBuffer): string {
+  const [a, b] = new Uint8Array(buffer.slice(0, 2));
+  if ((a === 0xff && b === 0xfe) || (a === 0xfe && b === 0xff)) return new TextDecoder(a === 0xff ? "utf-16le" : "utf-16be").decode(buffer);
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(buffer);
   } catch {
@@ -109,11 +152,22 @@ function sheetsFromHtml(html: string): { name: string; rows: string[][] }[] {
     for (const child of Array.from(el.children)) {
       if (child.tagName === "TABLE" && !child.querySelector("table")) {
         rows.push([]);
+        // A cell that covers several rows keeps its place in each of them.
+        const covered: Record<number, number> = {};
         for (const tr of Array.from(child.querySelectorAll("tr"))) {
-          rows.push(Array.from(tr.children).flatMap((td) => {
-            const span = Math.min(50, Number(td.getAttribute("colspan")) || 1);
-            return [text(td), ...Array<string>(span - 1).fill("")];
-          }));
+          const row: string[] = [];
+          const skip = () => { while (covered[row.length] > 0) { covered[row.length]--; row.push(""); } };
+          for (const td of Array.from(tr.children)) {
+            skip();
+            const wide = Math.min(50, Number(td.getAttribute("colspan")) || 1);
+            const high = Math.min(1200, Number(td.getAttribute("rowspan")) || 1);
+            for (let k = 0; k < wide; k++) {
+              if (high > 1) covered[row.length] = high - 1;
+              row.push(k === 0 ? text(td) : "");
+            }
+          }
+          skip();
+          rows.push(row);
         }
         rows.push([]);
       } else if (child.children.length > 0) walk(child);
@@ -147,17 +201,23 @@ export async function parseFile(file: File): Promise<ParsedFile> {
 /* ───────────── Finding the tables ───────────── */
 
 const has = (re: RegExp) => (h: string) => re.test(h);
-const DATE = has(/תאריך|מועד|date|^חודש$|^חודש (תשלום|פרעון|פירעון)/i);
-const BALANCE = has(/יתרה|יתרת|balance/i);
-const PRINCIPAL = has(/קרן|principal/i);
+/** Dates of payments. "תאריך סיום" and "תשלום הבא" describe the whole loan. */
+const DATE = (h: string) => /תאריך|מועד|date|^חודש$|^חודש (תשלום|פרעון|פירעון)/i.test(h) && !/סיום|סוף|סופי|פתיחה|הבא|עדכון|נכונות|ביצוע|העמדה|קבלת/.test(h);
+/** What is still owed is sometimes called principal: "קרן בלתי מסולקת". */
+const OWED = /קרן (ה)?(בלתי|לא|שטרם) (מסולקת|נפרע|נפרעה)|קרן (לסילוק|לפירעון|לפרעון)/;
+const BALANCE = (h: string) => (/יתרה|יתרת|balance/i.test(h) && !/תשלומים|תקופה|חודשים|זמן/.test(h)) || OWED.test(h);
+const PRINCIPAL = (h: string) => /קרן|principal/i.test(h) && !OWED.test(h);
+/** Columns beside the loan itself: linkage differences, arrears, fees, insurance. */
+const BESIDE = (h: string) => /הצמד|פיגור|עמל|ביטוח|הפרש|^(ה)?מדד/.test(h) && !/כולל|לאחר|אחרי/.test(h);
 const INTEREST = has(/רי?בית|interest/i);
 const RATE_WORD = has(/שיעור|אחוז|שנתי|%|נומינלי|מתואמ|אפקטיבי|rate/i);
 const PAYMENT = has(/תשלום|החזר|לחיוב|סכום חיוב|payment/i);
-const NUMBER_OF = has(/^(מס|מספר|#)/);
+const NUMBER_OF = has(/(^|\s)(מס(['׳.]|\s|$)|מספר(\s|$))|^#/);
+const BARE_SUM = has(/^סה("|״|'')?כ$/);
 const ORIGINAL = has(/מקורי|ראשוני|סכום (ה)?הלוואה|original/i);
-const NAME = has(/^שם|מסלול|סוג הלוואה|^(ה)?הלוואה$|מס(פר|'|׳)? (ה)?(הלוואה|תיק|מסלול)|^name$/i);
+const NAME = has(/^שם(?! ה?(לווה|לקוח|בנק|סניף))|מסלול|סוג הלוואה|^(ה)?הלוואה$|מס(פר|'|׳)? (ה)?(הלוואה|תיק|מסלול)|^name$/i);
 const NOTES = has(/הערות|פירוט|note/i);
-const TOTAL = /^(סה"כ|סה''כ|סה״כ|סהכ|סך הכל|סך הכול|סך|total)(\s|:|$)/i;
+const TOTAL = /^(סיכום|ס"ה|ס״ה|ס''ה|סה"כ|סה''כ|סה״כ|סהכ|סך הכל|סך הכול|סך|total)(\s|:|$)/i;
 const PAGE_LINE = /^(עמוד|דף|page)\s*\d+|^\d+\s*(מתוך|\/|of)\s*\d+$/i;
 
 /** Labels of details above a table, like "סכום מקורי:", which are no name for a loan. */
@@ -206,11 +266,20 @@ function sideBySide(rows: string[][]): [number, number][] {
   return parts;
 }
 
+/** Tables next to each other that start in different rows are read one by one. */
+function columnsApart(sheet: { name: string; rows: Cell[][] }): { name: string; rows: string[][] }[] {
+  const rows = sheet.rows.map((r) => r.map(cellText));
+  const parts = sideBySide(rows);
+  const cut = parts.map(([from, to]) => rows.map((r) => r.slice(from, to)));
+  const starts = cut.map((part) => part.findIndex((r, i) => r.some(DATE) && isHeader(r, part.slice(i + 1).find((x) => filled(x).length > 0))));
+  return parts.length > 1 && starts.every((i) => i >= 0) && new Set(starts).size > 1 ? cut.map((part) => ({ name: sheet.name, rows: part })) : [{ name: sheet.name, rows }];
+}
+
 export function findTables(sheets: { name: string; rows: Cell[][] }[]): ParsedFile {
   const tables: SourceTable[] = [];
   const unread: Unread[] = [];
-  for (const sheet of sheets) {
-    const all = sheet.rows.map((r) => r.map(cellText));
+  for (const sheet of sheets.flatMap(columnsApart)) {
+    const all = sheet.rows;
     const prefix = sheet.name && sheets.length > 1 ? `גיליון ${sheet.name}, ` : "";
     // Split the sheet at every header row. Text above a header is its title.
     const blocks: { at: number; header: number; body: number; end: number }[] = [];
@@ -241,11 +310,12 @@ export function findTables(sheets: { name: string; rows: Cell[][] }[]): ParsedFi
       let end = limit;
       if (n + 1 < blocks.length) while (end > b.body && !filled(all[end - 1]).some((c) => isValue(c)) ) end--;
       // Rows without a date after the last dated row are details of the next table, not payments.
-      const dateCol = all[b.body - 1].findIndex((h, c) => DATE(h) && all.slice(b.body, end).filter((r) => parseDate(r[c]) !== null).length >= 2);
+      const dateCol = all[b.body - 1].findIndex((h, c) => DATE(h) && all.slice(b.body, end).filter((r) => dateCell(r[c]) !== null).length >= 2);
       const cut = end;
-      if (dateCol >= 0) while (end > b.body && !parseDate(all[end - 1][dateCol]) && !TOTAL.test(filled(all[end - 1])[0] ?? "")) end--;
-      if (n + 1 === blocks.length) {
-        const tail = all.slice(end, cut).filter((r) => filled(r).some(isValue));
+      if (dateCol >= 0) while (end > b.body && !dateCell(all[end - 1][dateCol]) && !TOTAL.test(filled(all[end - 1])[0] ?? "")) end--;
+      {
+        // Between two tables, details of the next one like its original amount are expected.
+        const tail = all.slice(end, cut).filter((r) => r.some(isValue) && (n + 1 === blocks.length || !filled(r).some((c) => ORIGINAL(c) || DETAIL.test(c) || NAME(c))));
         if (tail.length > 0) unread.push({ where: `${prefix}שורות ${end + 1} עד ${cut}`, text: `אחרי הטבלה: ${tail.slice(0, 3).map((r) => filled(r).join(" ")).join(" | ").slice(0, 200)}` });
       }
       b.end = end;
@@ -260,20 +330,27 @@ export function findTables(sheets: { name: string; rows: Cell[][] }[]): ParsedFi
         for (const t of tracks) addTable({ all, b, columns: t.columns, headerRows: 1, title: t.title, sheetName: "", prefix, split: true, open, tables, unread });
         return;
       }
-      const parts = sideBySide(area);
+      let parts = sideBySide(area);
+      // Two tables with nothing between them: each one starts with its own date column.
+      const dates = names.map((h, c) => (DATE(h) ? c : -1)).filter((c) => c >= 0);
+      if (parts.length === 1 && dates.length > 1 && dates[0] === parts[0][0]) {
+        const cut = dates.map((from, k): [number, number] => [from, dates[k + 1] ?? parts[0][1]]);
+        const same = new Set(cut.map(([a, z]) => names.slice(a, z).filter(Boolean).join("|")));
+        if (same.size === 1) parts = cut;
+      }
       const split = parts.length > 1 && parts.every(([from, to]) => names.slice(from, to).some(DATE) && kinds(names.slice(from, to)) >= 2);
       for (const [from, to] of split ? parts : [[0, Math.max(...area.map((r) => r.length))] as [number, number]]) {
         const mine = above.map((r) => (split ? r.slice(Math.max(0, from - 1), to) : r));
-        const titleCells = mine.flat().filter((c) => c && !PAGE_LINE.test(c) && !isValue(c) && !DETAIL.test(c));
+        const titleCells = mine.filter((r) => !r.some(isValue) || r.some(NAME)).flat().filter((c) => c && !PAGE_LINE.test(c) && !isValue(c) && !DETAIL.test(c) && !NUMBER_OF(c));
         const amount = mine.find((r) => r.some(ORIGINAL) && r.some((c) => parseNum(c) !== null));
         addTable({
           all, b, columns: range(from, to), headerRows: b.body - b.header, title: titleCells.slice(-2).join(" ").slice(0, 120),
-          original: amount?.map(parseNum).find((v): v is number => v !== null),
+          original: amount?.slice(amount.findIndex(ORIGINAL)).map(parseNum).find((v): v is number => v !== null),
           sheetName: sheets.length > 1 ? sheet.name : "", prefix, split, open, tables, unread,
         });
       }
     });
-    const before = all.slice(0, blocks[0].header).filter((r) => filled(r).filter(isValue).length >= 2);
+    const before = all.slice(0, blocks[0].header).filter((r) => filled(r).filter(isValue).length >= 2 && !r.some(ORIGINAL));
     if (before.length > 0) unread.push({ where: `${prefix}מעל הטבלה הראשונה`, text: `${before.length} שורות עם מספרים בלי כותרת` });
   }
   if (tables.length === 0) throw new Error("לא מצאתי טבלה עם כותרות ונתונים בקובץ");
@@ -310,24 +387,32 @@ function addTable({ all, b, columns: at, headerRows, title, sheetName, original,
   const spot = split ? columns[columns.length - 1].index : 0;
 
   const where = `${prefix}שורות ${b.header + 1} עד ${b.end}${split && title ? `, ${title}` : ""}`;
-  const table: SourceTable = { where, title: title || sheetName, original, headers: columns.map((c) => c.name), rows: [], totals: [] };
+  const table: SourceTable = { where, title: cleanName(title) ? title : sheetName || title, original, headers: columns.map((c) => c.name), rows: [], totals: [] };
   const lines: string[] = [];
   for (let i = b.body; i < b.end; i++) {
     const row = columns.map((c) => all[i][c.index] ?? "");
     const cells = filled(row);
-    if (cells.length === 0) continue;
+    // Empty lines, and a line under the header with only signs like ₪ and %.
+    if (cells.every((c) => /^[₪%$€()\s"'׳״שחנ]{1,5}$/.test(c))) continue;
     if (TOTAL.test(cells[0])) table.totals.push(row);
     else if (cells.length === 1 && columns.length > 2) { if (!PAGE_LINE.test(cells[0])) lines.push(cells[0]); }
     else table.rows.push(row);
   }
+  // Some banks write every amount of a debt with a minus.
+  columns.forEach(({ name }, c) => {
+    if (![BALANCE, PRINCIPAL, PAYMENT, ORIGINAL, INTEREST].some((f) => f(name))) return;
+    const numbers = table.rows.map((r) => parseNum(r[c])).filter((v): v is number => v !== null && v !== 0);
+    if (numbers.length === 0 || numbers.some((v) => v > 0)) return;
+    for (const r of [...table.rows, ...table.totals]) { const v = parseNum(r[c]); if (v) r[c] = String(-v) + (r[c].includes("%") ? "%" : ""); }
+  });
   if (lines.length > 0) unread.push({ where, text: `טקסט בתוך הטבלה: ${lines.slice(0, 3).join(" | ").slice(0, 200)}${lines.length > 3 ? ` ועוד ${lines.length - 3}` : ""}` });
 
   // The same header again is the next page of the same table, unless a new title or earlier dates say otherwise.
   const same = [...open].reverse().find((o) => o.table.headers.join("|") === table.headers.join("|") && o.spot === spot);
   if (same && (!title || title === same.titled)) {
     const d = guessMapping(table).paymentDate;
-    const lastDate = d === undefined ? null : parseDate(same.table.rows[same.table.rows.length - 1]?.[d]);
-    const firstDate = d === undefined ? null : parseDate(table.rows[0]?.[d]);
+    const lastDate = d === undefined ? null : dateCell(same.table.rows[same.table.rows.length - 1]?.[d]);
+    const firstDate = d === undefined ? null : dateCell(table.rows[0]?.[d]);
     if (!lastDate || !firstDate || firstDate > lastDate) {
       same.table.rows.push(...table.rows);
       same.table.totals.push(...table.totals);
@@ -345,13 +430,18 @@ function addTable({ all, b, columns: at, headerRows, title, sheetName, original,
 
 /* ───────────── Matching columns to fields ───────────── */
 
+const PRIME = /פריים|prime/i;
+const BEFORE = /לפני|פתיחה|תחיל/;
+
 /** Matches columns by their Hebrew names and by what is in them. Works without AI. */
 export function guessMapping(table: Pick<SourceTable, "headers" | "rows">): Mapping {
   const { headers, rows } = table;
   const col = (i: number) => rows.map((r) => r[i]).filter((c) => c !== "");
   const share = (i: number, ok: (c: string) => boolean) => (col(i).length === 0 ? 0 : col(i).filter(ok).length / col(i).length);
   const numeric = (i: number) => share(i, (c) => parseNum(c) !== null) > 0.6;
-  const rateLike = (i: number) => numeric(i) && col(i).every((c) => { const n = parseNum(c); return n === null || c.includes("%") || Math.abs(n) <= 30; });
+  /** 1, 2, 3 and on: the number of the payment. */
+  const counts = (i: number) => rows.length > 2 && rows.every((r, k) => k === 0 || (parseNum(r[i]) ?? NaN) - (parseNum(rows[k - 1][i]) ?? NaN) === 1);
+  const rateLike = (i: number) => share(i, (c) => parseNum(c) !== null || PRIME.test(c)) > 0.6 && col(i).every((c) => { const n = parseNum(c); return n === null || c.includes("%") || Math.abs(n) <= 30; });
   const m: Mapping = {};
   const taken = new Set<number>();
   const take = (field: Field, ok: (h: string, i: number) => boolean, last = false) => {
@@ -360,38 +450,73 @@ export function guessMapping(table: Pick<SourceTable, "headers" | "rows">): Mapp
     const hit = last ? found[found.length - 1] : found[0];
     if (hit) { m[field] = hit.i; taken.add(hit.i); }
   };
-  take("paymentDate", (h, i) => DATE(h) && share(i, (c) => parseDate(c) !== null) > 0.6);
+  /** An amount with the linkage to the index comes before the same amount without it. */
+  const takeMoney = (field: Field, ok: (h: string, i: number) => boolean) => {
+    take(field, (h, i) => ok(h, i) && !BESIDE(h) && /צמוד|כולל הצמדה/.test(h) && !/לא צמוד/.test(h));
+    take(field, (h, i) => ok(h, i) && !BESIDE(h));
+  };
+  take("paymentDate", (h, i) => DATE(h) && share(i, (c) => dateCell(c) !== null) > 0.6);
   take("originalAmount", (h, i) => ORIGINAL(h) && numeric(i));
   // Several balances: before and after the payment. The one after it is wanted.
-  take("currentBalance", (h, i) => BALANCE(h) && numeric(i) && /אחרי|לאחר|סגירה|סוף/.test(h));
-  take("currentBalance", (h, i) => BALANCE(h) && numeric(i) && !/לפני|פתיחה|תחיל/.test(h));
-  take("currentBalance", (h, i) => BALANCE(h) && numeric(i));
-  take("annualInterestRate", (h, i) => INTEREST(h) && RATE_WORD(h) && rateLike(i) && !/מתואמ|אפקטיבי|מרווח|עוגן|בסיס/.test(h));
-  take("annualInterestRate", (h, i) => INTEREST(h) && RATE_WORD(h) && rateLike(i) && !/מרווח|עוגן|בסיס/.test(h));
-  take("monthlyInterestAmount", (h, i) => INTEREST(h) && !PRINCIPAL(h) && numeric(i) && !rateLike(i) && !RATE_WORD(h));
-  take("principalAmount", (h, i) => PRINCIPAL(h) && !INTEREST(h) && !BALANCE(h) && numeric(i));
-  take("monthlyPayment", (h, i) => PAYMENT(h) && !NUMBER_OF(h) && numeric(i) && /סה|כולל|חודשי|total/i.test(h));
-  take("monthlyPayment", (h, i) => (PAYMENT(h) || (PRINCIPAL(h) && INTEREST(h))) && !NUMBER_OF(h) && !BALANCE(h) && numeric(i) && !/הפרש|עמל|ביטוח/.test(h));
-  // A bare "ריבית" with small numbers: a rate, unless the balance says these are the last small interest payments.
-  const bare = headers.findIndex((h, i) => !taken.has(i) && INTEREST(h) && !RATE_WORD(h) && !/מרווח|עוגן|בסיס/.test(h) && rateLike(i));
+  takeMoney("currentBalance", (h, i) => BALANCE(h) && numeric(i) && /אחרי|לאחר|סגירה|סוף/.test(h));
+  takeMoney("currentBalance", (h, i) => BALANCE(h) && numeric(i) && !BEFORE.test(h));
+  takeMoney("currentBalance", (h, i) => BALANCE(h) && numeric(i));
+  const yearly = (h: string, i: number) => INTEREST(h) && RATE_WORD(h) && rateLike(i) && !BESIDE(h) && !/מרווח|עוגן|בסיס/.test(h);
+  take("annualInterestRate", (h, i) => yearly(h, i) && !/מתואמ|אפקטיבי/.test(h));
+  take("annualInterestRate", yearly);
+  takeMoney("monthlyInterestAmount", (h, i) => INTEREST(h) && !PRINCIPAL(h) && numeric(i) && !rateLike(i) && !RATE_WORD(h));
+  takeMoney("principalAmount", (h, i) => PRINCIPAL(h) && !INTEREST(h) && !BALANCE(h) && numeric(i));
+  takeMoney("monthlyPayment", (h, i) => PAYMENT(h) && !NUMBER_OF(h) && numeric(i) && !counts(i) && /סה|כולל|חודשי|total/i.test(h));
+  if (m.principalAmount !== undefined) takeMoney("monthlyPayment", (h, i) => BARE_SUM(h) && numeric(i));
+  takeMoney("monthlyPayment", (h, i) => (PAYMENT(h) || (PRINCIPAL(h) && INTEREST(h))) && !NUMBER_OF(h) && !BALANCE(h) && numeric(i) && !counts(i));
+  // A bare "ריבית" with small numbers can be a rate or the small interest payments of a small loan.
+  const bare = headers.findIndex((h, i) => !taken.has(i) && INTEREST(h) && !RATE_WORD(h) && !BESIDE(h) && !/מרווח|עוגן|בסיס/.test(h) && rateLike(i));
   if (bare >= 0) {
-    const field: Field = m.annualInterestRate !== undefined || (m.principalAmount !== undefined && m.monthlyInterestAmount === undefined && !col(bare).some((c) => c.includes("%")) && new Set(col(bare)).size > col(bare).length / 3 && fitsInterest(rows, bare, m)) ? "monthlyInterestAmount" : "annualInterestRate";
+    const field: Field = m.annualInterestRate !== undefined || (!col(bare).some((c) => c.includes("%")) && looksLikeAmounts(rows, bare, m)) ? "monthlyInterestAmount" : "annualInterestRate";
     if (m[field] === undefined) { m[field] = bare; taken.add(bare); }
   }
-  take("name", (h, i) => NAME(h) && (NUMBER_OF(h) || !numeric(i)));
+  take("name", (h, i) => NAME(h) && !numeric(i));
+  take("name", (h) => NAME(h) && NUMBER_OF(h));
   take("notes", (h) => NOTES(h));
   return m;
 }
 
-/** principal + interest = payment tells that a column holds amounts and not rates. Without a payment column, amounts are assumed. */
-function fitsInterest(rows: string[][], i: number, m: Mapping): boolean {
-  if (m.monthlyPayment === undefined) return true;
-  const ok = rows.filter((r) => Math.abs((parseNum(r[m.principalAmount!]) ?? 0) + (parseNum(r[i]) ?? 0) - (parseNum(r[m.monthlyPayment!]) ?? NaN)) < 1);
-  return ok.length > rows.length / 2;
+/** Do these small numbers fit as interest in shekels better than as a yearly rate? The payment and the balance tell. */
+function looksLikeAmounts(rows: string[][], i: number, m: Mapping): boolean {
+  if (m.paymentDate === undefined) return false;
+  const num = (r: string[] | undefined, f: Field) => (m[f] === undefined ? null : parseNum(r?.[m[f]!]));
+  let asAmount = 0;
+  let asRate = 0;
+  let seen = 0;
+  rows.forEach((r, k) => {
+    const value = parseNum(r[i]);
+    const payment = num(r, "monthlyPayment");
+    const open = num(rows[k - 1], "currentBalance");
+    const now = num(r, "currentBalance");
+    const principal = num(r, "principalAmount") ?? (open !== null && now !== null ? open - now : null);
+    if (value === null || payment === null || principal === null || (open === null && m.currentBalance !== undefined)) return;
+    seen++;
+    asAmount += Math.abs(payment - principal - value);
+    asRate += open === null ? 0 : Math.abs(payment - principal - (open * value) / 1200);
+  });
+  // Without a payment to compare with, a number that changes from month to month is an amount.
+  if (seen === 0) return m.principalAmount !== undefined && (rows.every((r) => !parseNum(r[i])) || new Set(rows.map((r) => r[i])).size > rows.length / 3);
+  return m.currentBalance === undefined ? asAmount / seen < 1 : asAmount <= asRate;
 }
 
+/** A list of loans can have a date column too. In a payment table at least one loan has several dates. */
 const isSchedule = (t: SourceTable, m: Mapping) =>
-  m.paymentDate !== undefined && t.rows.length >= 2 && (m.monthlyInterestAmount !== undefined || m.principalAmount !== undefined || (m.monthlyPayment !== undefined && m.currentBalance !== undefined));
+  m.paymentDate !== undefined && byTrack(t, m).some((g) => g.rows.length >= 2) && (m.monthlyInterestAmount !== undefined || m.principalAmount !== undefined || paysDown(t, m));
+
+/** With only payments and balances, each balance has to be the one before it less a part of the payment. Otherwise these are different loans. */
+function paysDown(t: SourceTable, m: Mapping): boolean {
+  if (m.monthlyPayment === undefined || m.currentBalance === undefined) return false;
+  return byTrack(t, m).every((g) => {
+    const pairs = g.rows.slice(1).map((r, i) => [parseNum(g.rows[i][m.currentBalance!]), parseNum(r[m.currentBalance!]), parseNum(r[m.monthlyPayment!])]);
+    const known = pairs.filter((p): p is number[] => p.every((x) => x !== null)).map(([a, b, pay]) => Math.sign(a - b) * (Math.abs(a - b) <= pay * 1.02 + 1 ? 1 : 0));
+    return known.length > 0 && (known.filter((x) => x === 1).length > known.length * 0.7 || known.filter((x) => x === -1).length > known.length * 0.7);
+  });
+}
 const isRateList = (m: Mapping) =>
   m.paymentDate !== undefined && m.annualInterestRate !== undefined && [m.principalAmount, m.monthlyInterestAmount, m.monthlyPayment, m.currentBalance].every((x) => x === undefined);
 const isList = (m: Mapping) => m.currentBalance !== undefined || (m.originalAmount !== undefined && m.monthlyPayment !== undefined);
@@ -408,11 +533,19 @@ export function buildLoans(file: ParsedFile, mappings: Mapping[]): ImportResult 
   const loans: FoundLoan[] = [];
   const unread = [...file.unread];
   const rateLists: { table: SourceTable; m: Mapping }[] = [];
+  const again = new Map<FoundLoan, (rate: (date?: string) => number | undefined) => FoundLoan>();
 
   file.tables.forEach((table, i) => {
     const m = mappings[i];
     if (isSchedule(table, m)) {
-      for (const group of byTrack(table, m)) loans.push(scheduleLoan(table, m, group.rows, group.name));
+      for (const group of byTrack(table, m)) {
+        const found = scheduleLoan(table, m, group.rows, group.name);
+        loans.push(found);
+        again.set(found, (rate) => scheduleLoan(table, m, group.rows, group.name, rate));
+      }
+    } else if (unreadDates(table, m)) {
+      const c = unreadDates(table, m)!;
+      unread.push({ where: table.where, text: `לא הצלחתי לקרוא את התאריכים בעמודה "${c.header}", למשל "${c.example}". הטבלה (${table.rows.length} שורות) לא נכנסה` });
     } else if (isRateList(m)) rateLists.push({ table, m });
     else if (isList(m)) loans.push(...listLoans(table, m, unread));
     else unread.push({ where: table.where, text: `לא הבנתי מה יש בטבלה${table.title ? ` "${table.title}"` : ""} (${table.rows.length} שורות)` });
@@ -426,16 +559,12 @@ export function buildLoans(file: ParsedFile, mappings: Mapping[]): ImportResult 
       continue;
     }
     const steps = table.rows
-      .map((r) => ({ date: parseDate(r[m.paymentDate!]), rate: parseRate(r[m.annualInterestRate!]) }))
-      .filter((s): s is { date: string; rate: number } => s.date !== null && s.rate !== null)
+      .map((r) => ({ date: dateCell(r[m.paymentDate!]), rate: rateReader(table, m)(r[m.annualInterestRate!]) }))
+      .filter((s): s is { date: string; rate: number } => s.date !== null && s.rate !== undefined)
       .sort((a, b) => a.date.localeCompare(b.date));
     if (steps.length < table.rows.length) unread.push({ where: table.where, text: `${table.rows.length - steps.length} שורות של שינויי ריבית לא נקראו` });
-    for (const row of target.loan.importedSchedule!) {
-      const step = steps.filter((s) => row.date && s.date <= row.date).pop();
-      if (step) row.annualRate = step.rate;
-    }
-    target.loan = { ...target.loan, ...rateSummary(target.loan.importedSchedule!) };
-    target.source += ` + ${table.where}`;
+    const withRates = again.get(target)!((date) => steps.filter((s) => date && s.date <= date).pop()?.rate);
+    Object.assign(target, withRates, { source: `${target.source} + ${table.where}` });
   }
   const names = new Map<string, number>();
   for (const { loan } of loans) {
@@ -444,6 +573,13 @@ export function buildLoans(file: ParsedFile, mappings: Mapping[]): ImportResult 
     if (n > 1) loan.name = `${loan.name} (${n})`;
   }
   return { loans, unread };
+}
+
+/** A payment table whose dates can't be read must not turn into a list with a loan for every row. */
+function unreadDates(table: SourceTable, m: Mapping): { header: string; example: string } | null {
+  const i = table.headers.findIndex((h, c) => DATE(h) && table.rows.filter((r) => r[c]).length > table.rows.length / 2);
+  if (i < 0 || m.paymentDate !== undefined || table.rows.length < 2 || (m.principalAmount === undefined && m.monthlyInterestAmount === undefined)) return null;
+  return { header: table.headers[i], example: table.rows.find((r) => r[i])![i].slice(0, 30) };
 }
 
 /** A column with the track's name splits one table into a loan for each track. */
@@ -459,7 +595,7 @@ function byTrack(table: SourceTable, m: Mapping): { name: string; rows: string[]
   return names.map((name) => ({ name, rows: groups.get(name)! }));
 }
 
-function scheduleLoan(table: SourceTable, m: Mapping, source: string[][], name: string): FoundLoan {
+function scheduleLoan(table: SourceTable, m: Mapping, source: string[][], name: string, rateOn?: (date?: string) => number | undefined): FoundLoan {
   const warnings: string[] = [];
   const at = (r: string[], f: Field) => (m[f] === undefined ? undefined : r[m[f]!]);
   const num = (r: string[], f: Field) => parseNum(at(r, f)) ?? undefined;
@@ -467,34 +603,41 @@ function scheduleLoan(table: SourceTable, m: Mapping, source: string[][], name: 
   // Every filled cell has to become a value. What doesn't is counted and reported.
   for (const f of Object.keys(FIELD_NAMES) as Field[]) {
     if (m[f] === undefined) continue;
-    const bad = source.filter((r) => at(r, f) !== "" && (f === "paymentDate" ? parseDate(at(r, f)) : parseNum(at(r, f))) === null);
+    const bad = source.filter((r) => at(r, f) !== "" && (f === "paymentDate" ? dateCell(at(r, f)) : parseNum(at(r, f))) === null);
     const empty = source.filter((r) => at(r, f) === "").length;
-    if (bad.length > 0) warnings.push(`${bad.length} ערכים בעמודת ${FIELD_NAMES[f]} לא נקראו, למשל "${at(bad[0], f)!.slice(0, 30)}"`);
-    if (f === "paymentDate" && empty > 0) warnings.push(`${empty} שורות בלי תאריך`);
+    if (bad.length > 0) warnings.push(`${count(bad.length, "ערך אחד", "ערכים")} בעמודת ${FIELD_NAMES[f]} לא ${bad.length === 1 ? "נקרא" : "נקראו"}, למשל "${at(bad[0], f)!.slice(0, 30)}"`);
+    if (f === "paymentDate" && empty > 0) warnings.push(`${count(empty, "שורה אחת", "שורות")} בלי תאריך`);
   }
 
   // "קרן (2)" means another set of columns, which one loan can't take in.
   const extra = table.headers.filter((h, i) => / \(\d+\)$/.test(h) && isKnown(h) && !Object.values(m).includes(i) && source.some((r) => parseNum(r[i]) !== null));
   if (extra.length > 0) warnings.push(`עמודות שחוזרות פעמיים לא נכנסו: ${extra.join(", ")}. ייתכן שזה מסלול נוסף`);
+  const nameless = table.headers.filter((h, i) => /^עמודה \d+$/.test(h) && !Object.values(m).includes(i) && source.filter((r) => parseNum(r[i]) !== null).length > 1);
+  if (nameless.length > 0) warnings.push(`יש עמודות עם מספרים ובלי כותרת, והן לא נכנסו: ${nameless.join(", ")}`);
+  const readRate = rateReader(table, m);
   const raw = source.map((r) => ({
-    date: parseDate(at(r, "paymentDate")) ?? undefined,
+    date: dateCell(at(r, "paymentDate")) ?? undefined,
     payment: num(r, "monthlyPayment"),
     principal: num(r, "principalAmount"),
     interest: num(r, "monthlyInterestAmount"),
     balance: num(r, "currentBalance"),
-    annualRate: parseRate(at(r, "annualInterestRate")) ?? undefined,
+    annualRate: rateOn?.(dateCell(at(r, "paymentDate")) ?? undefined) ?? readRate(at(r, "annualInterestRate")),
   }));
-  return finishSchedule(raw, { name, title: table.title, source: `${table.where}`, warnings, original: m.originalAmount === undefined ? table.original : num(source[0], "originalAmount"), totals: table.totals.length === 1 && source === table.rows ? { principal: num(table.totals[0], "principalAmount"), interest: num(table.totals[0], "monthlyInterestAmount") } : undefined });
+  return finishSchedule(raw, {
+    balanceBefore: m.currentBalance !== undefined && BEFORE.test(table.headers[m.currentBalance]), name, title: table.title, source: `${table.where}`, warnings, original: m.originalAmount === undefined ? table.original : num(source[0], "originalAmount"), totals: table.totals.length === 1 && source === table.rows && !/\d{4}/.test(filled(table.totals[0])[0] ?? "") ? { principal: num(table.totals[0], "principalAmount"), interest: num(table.totals[0], "monthlyInterestAmount") } : undefined });
 }
 
 interface FinishOptions {
   name: string; title: string; source: string; warnings: string[]; original?: number;
   totals?: { principal?: number; interest?: number };
+  /** The column's own name says that the balance is from before the payment. */
+  balanceBefore?: boolean;
 }
 
 /** Completes the rows, checks that they add up, and turns them into a loan as it stands today. */
 export function finishSchedule(raw: ImportedPaymentRow[], o: FinishOptions): FoundLoan {
   const warnings = o.warnings;
+  let original = o.original;
   const rows = raw.map((r) => ({ ...r }));
   if (rows.length > 1200) warnings.push(`נכנסו רק 1,200 מתוך ${rows.length} שורות`);
   rows.splice(1200);
@@ -513,45 +656,59 @@ export function finishSchedule(raw: ImportedPaymentRow[], o: FinishOptions): Fou
   }
   const days = rows.map((r) => r.date).filter(Boolean);
   const twice = days.length - new Set(days).size;
-  if (twice > 0) warnings.push(`${twice} תאריכים מופיעים יותר מפעם אחת. ייתכן שיש כאן יותר ממסלול אחד`);
+  if (twice > 0) warnings.push(`${count(twice, "תאריך אחד מופיע", "תאריכים מופיעים")} יותר מפעם אחת. ייתכן שיש כאן יותר ממסלול אחד`);
 
-  // Is the balance written before or after the payment? The numbers themselves answer.
-  const pairs = rows.slice(1).map((r, i) => ({ prev: rows[i], r })).filter(({ prev, r }) => prev.balance !== undefined && r.balance !== undefined);
-  const miss = (f: (p: (typeof pairs)[number]) => number | undefined) => pairs.map((p) => Math.abs(p.prev.balance! - p.r.balance! - (f(p) ?? NaN))).filter((x) => !Number.isNaN(x));
-  const after = miss((p) => p.r.principal);
-  const before = miss((p) => p.prev.principal);
+  // The day the money was given: a balance and no payment. It is where the table starts.
+  const gave = rows[0];
+  if (rows.length > 2 && gave.balance !== undefined && !gave.payment && !gave.principal && !gave.interest) {
+    original ??= gave.balance;
+    rows.shift();
+  }
+  const short = rows.filter((r) => r.payment !== undefined && r.principal !== undefined && r.interest !== undefined && r.principal > 0 && r.payment + 1 < r.principal + r.interest);
+  if (short.length > rows.length / 2) warnings.push("התשלום בטבלה קטן מהקרן והריבית ביחד. כדאי לבדוק שעמודת התשלום הותאמה נכון");
+
   const total = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
-  const isBefore = before.length > 0 && total(before) < total(after);
+  const isBefore = balanceIsBefore(rows, o.balanceBefore === true);
   if (isBefore) {
     rows.forEach((r, i) => {
       const next = rows[i + 1]?.balance;
       r.balance = next ?? (r.balance !== undefined && r.principal !== undefined ? round2(Math.max(0, r.balance - r.principal)) : r.balance);
     });
   }
-  const opening = (i: number) => {
-    const r = rows[i];
-    if (i > 0 && rows[i - 1].balance !== undefined) return rows[i - 1].balance;
-    return r.balance !== undefined && r.principal !== undefined ? r.balance + r.principal : i === 0 ? o.original : undefined;
-  };
-  if (rows.every((r) => r.balance === undefined) && o.original !== undefined) {
-    let b = o.original;
-    for (const r of rows) { b = round2(Math.max(0, b - (r.principal ?? 0))); r.balance = b; }
-  }
-  if (rows.every((r) => r.annualRate === undefined)) {
-    rows.forEach((r, i) => {
-      const start = opening(i);
-      // Rounding makes the rate of the last tiny balances meaningless.
-      if (start !== undefined && start > 1000 && r.interest !== undefined) r.annualRate = Math.round((r.interest / start) * 12 * 100 * 1000) / 1000;
-    });
+  fillBalances(rows, original, warnings);
+  fillInterest(rows, original);
+
+  const opening = (i: number) => (i > 0 ? rows[i - 1].balance : openingBalance(rows) ?? original);
+  const months = (i: number) => (i > 0 && rows[i].date && rows[i - 1].date ? Math.max(1, periodsApart(rows[i - 1].date!, rows[i].date!)) : 1);
+  const biggest = Math.max(0, ...rows.map((r) => r.balance ?? 0));
+  /** The yearly rate that the interest itself shows. Rounding makes it meaningless for the last tiny balances. */
+  const shown = rows.map((r, i) => {
+    const start = opening(i);
+    return start !== undefined && start > Math.max(50, biggest / 100) && r.interest !== undefined ? Math.round((r.interest / start / months(i)) * 1200 * 1000) / 1000 : undefined;
+  });
+  // The first period is often shorter or longer than a month, so its interest doesn't show the rate.
+  if (shown[0] !== undefined && shown[1] !== undefined && Math.abs(shown[0] - shown[1]) > 0.15 * shown[1]) shown[0] = shown[1];
+  if (rows.every((r) => r.annualRate === undefined)) rows.forEach((r, i) => { r.annualRate = shown[i]; });
+  else {
+    const off = rows.map((r, i) => (r.annualRate === undefined || shown[i] === undefined ? null : Math.abs(r.annualRate - shown[i]!))).filter((x): x is number => x !== null);
+    if (off.length > 2 && middle(off) > Math.max(0.5, 0.2 * Math.abs(middle(shown.filter((x): x is number => x !== undefined))))) warnings.push(`אחוז הריבית בטבלה לא מתאים לריבית בשקלים. החישוב הולך לפי השקלים`);
   }
 
   // Checks. The person sees every one of these before anything is saved.
-  const steps = rows.slice(1).map((r, i) => (r.date && rows[i].date ? monthsApart(rows[i].date!, r.date) : null));
+  const steps = rows.slice(1).map((r, i) => (r.date && rows[i].date ? periodsApart(rows[i].date!, r.date) : null));
   const usual = steps.filter((s) => s === 1).length > steps.length / 2;
   const gaps = usual ? steps.map((s, i) => ({ s, i })).filter(({ s }) => s !== null && s > 1) : [];
   if (gaps.length > 0) warnings.push(`חסרים חודשים בטבלה, למשל אחרי ${show(rows[gaps[0].i].date!)}`);
-  const jumps = (isBefore ? before : after).filter((x) => x > 5 + 0.002 * (rows[0].balance ?? 0));
-  if (jumps.length > 0) warnings.push(`ב-${jumps.length} שורות היתרה לא יורדת לפי הקרן. בהלוואה צמודת מדד זה רגיל, ואחרת ייתכן שחסרות שורות`);
+  // How much the balance grew besides the interest, as a share of it.
+  const grew = rows.slice(1).flatMap((r, i) => {
+    const prev = rows[i].balance;
+    return prev !== undefined && prev > 100 && r.balance !== undefined && r.principal !== undefined ? [{ by: r.balance + r.principal - prev, share: (r.balance + r.principal) / prev - 1, unpaid: Math.max(0, r.principal + (r.interest ?? 0) - (r.payment ?? 0)) }] : [];
+  });
+  // In a grace period the interest that wasn't paid joins the balance. That is no linkage and no missing row.
+  const linked = grew.filter((g) => Math.abs(g.by) > 1 && Math.abs(g.by - g.unpaid) > 1);
+  const isLinked = linked.length > grew.length * 0.6 && linked.every((g) => Math.abs(g.share) < 0.02) && linked.filter((g) => g.by > 0).length > linked.length / 2;
+  const jumps = linked.filter((g) => Math.abs(g.by) > 5 + 0.002 * (rows[0].balance ?? 0));
+  if (!isLinked && jumps.length > 0) warnings.push(`${jumps.length === 1 ? "בשורה אחת" : `ב-${jumps.length} שורות`} היתרה לא יורדת לפי הקרן. ייתכן שחסרות שורות`);
   for (const [key, label] of [["principal", "הקרן"], ["interest", "הריבית"]] as const) {
     const want = o.totals?.[key];
     const got = total(rows.map((r) => r[key] ?? 0));
@@ -564,33 +721,95 @@ export function finishSchedule(raw: ImportedPaymentRow[], o: FinishOptions): Fou
   const now = today();
   let current = -1;
   rows.forEach((r, i) => { if (r.date && r.date <= now) current = i; });
-  const originalAmount = o.original ?? opening(0) ?? rows[0].balance ?? 0;
+  const start = openingBalance(rows) ?? original;
   const next = rows[current + 1] ?? lastRow;
   const rates = rows.slice(0, current + 2).filter((r) => r.annualRate !== undefined);
+  const balance = current >= 0 ? rows[current].balance : start;
   const complete = rows.every((r) => r.date && r.balance !== undefined && r.payment !== undefined) && rows.some((r) => r.annualRate !== undefined);
-  if (!complete && rows.every((r) => r.balance !== undefined)) warnings.push("אין בטבלה מספיק נתונים לחישוב חודש אחרי חודש, והתוכנית תחושב לפי ריבית ותשלום קבועים");
+  if (balance === undefined) warnings.push("לא מצאתי את היתרה של היום. צריך להקליד אותה");
+  else if (!complete) warnings.push("אין בטבלה מספיק נתונים לחישוב חודש אחרי חודש, והתוכנית תחושב לפי ריבית ותשלום קבועים");
   const loan: Partial<Loan> = {
-    name: cleanName(o.name) || cleanName(o.title) || "הלוואה מיובאת",
-    originalAmount: round2(originalAmount),
-    currentBalance: current >= 0 ? (rows[current].balance ?? 0) : round2(originalAmount),
-    annualInterestRate: rates[rates.length - 1]?.annualRate ?? rows.find((r) => r.annualRate !== undefined)?.annualRate ?? 0,
-    monthlyPayment: next.payment ?? 0,
+    name: cleanName(o.name) || cleanName(o.title) || GENERIC_NAME,
+    originalAmount: round2(Math.max(0, original ?? start ?? rows[0].balance ?? 0)),
+    currentBalance: balance === undefined ? undefined : round2(Math.max(0, balance)),
+    annualInterestRate: rates[rates.length - 1]?.annualRate ?? rows.find((r) => r.annualRate !== undefined)?.annualRate,
+    monthlyPayment: next.payment,
     startDate: rows[0].date,
     importedSchedule: rows,
     useSchedule: complete,
     ...rateSummary(rows),
+    ...(isLinked ? { rateType: "cpi" as const } : {}),
   };
-  if (current === rows.length - 1 && (loan.currentBalance ?? 0) < 1) { loan.status = "paid"; loan.currentBalance = 0; }
+  if (current === rows.length - 1 && balance !== undefined && balance < 1) { loan.status = "paid"; loan.currentBalance = 0; }
   return { loan, source: o.source, warnings };
+}
+
+/** Is the balance written before or after the payment? The numbers themselves answer, and the column's name when they don't. */
+function balanceIsBefore(rows: ImportedPaymentRow[], byName: boolean): boolean {
+  const last = rows[rows.length - 1];
+  if (last?.balance !== undefined && last.principal !== undefined && last.principal > 1) {
+    if (Math.abs(last.balance) < 1) return false;
+    if (Math.abs(last.balance - last.principal) < 2 + 0.002 * last.principal && !rows.some((r) => r !== last && r.balance !== undefined && r.balance <= last.balance!)) return true;
+  }
+  const pairs = rows.slice(1).map((r, i) => ({ prev: rows[i], r })).filter(({ prev, r }) => prev.balance !== undefined && r.balance !== undefined && prev.principal !== undefined && r.principal !== undefined);
+  const off = (f: (p: (typeof pairs)[number]) => number) => pairs.reduce((t, p) => t + Math.abs(p.prev.balance! - p.r.balance! - f(p)), 0);
+  const before = off((p) => p.prev.principal!);
+  const after = off((p) => p.r.principal!);
+  if (Math.abs(before - after) <= 0.01 * pairs.length + 0.2 * Math.max(before, after)) return byName;
+  return before < after;
+}
+
+function fillBalances(rows: ImportedPaymentRow[], original: number | undefined, warnings: string[]) {
+  const missing = rows.filter((r) => r.balance === undefined).length;
+  const lastWasEmpty = rows[rows.length - 1]?.balance === undefined;
+  if (missing === 0) return;
+  if (missing === rows.length) {
+    if (rows.some((r) => r.principal === undefined)) return;
+    // From the original amount down, and without it from the last payment up.
+    let b = original ?? rows.reduce((t, r) => t + r.principal!, 0);
+    for (const r of rows) { b = round2(Math.max(0, b - r.principal!)); r.balance = b; }
+    if (original === undefined) warnings.push("היתרה לא כתובה בטבלה. חישבתי אותה מכל תשלומי הקרן שבה, וכדאי להשוות לבנק");
+    return;
+  }
+  rows.forEach((r, i) => { if (r.balance === undefined && rows[i - 1]?.balance !== undefined && r.principal !== undefined) r.balance = round2(Math.max(0, rows[i - 1].balance! - r.principal)); });
+  for (let i = rows.length - 2; i >= 0; i--) {
+    const next = rows[i + 1];
+    if (rows[i].balance === undefined && next.balance !== undefined && next.principal !== undefined) rows[i].balance = round2(next.balance + next.principal);
+  }
+  const left = rows.filter((r) => r.balance === undefined).length;
+  // A last row without a balance is simply the end of the loan.
+  const onlyLast = missing === 1 && lastWasEmpty && (rows[rows.length - 1].balance ?? 1) < 1;
+  if (missing > left && !onlyLast) warnings.push(`${missing - left === 1 ? "בשורה אחת" : `ב-${missing - left} שורות`} לא הייתה יתרה, וחישבתי אותה מהקרן`);
+}
+
+/** A table with only payments and balances: what didn't go off the balance is interest. With only a rate, the interest follows from it. */
+function fillInterest(rows: ImportedPaymentRow[], original: number | undefined) {
+  rows.forEach((r, i) => {
+    const open = i > 0 ? rows[i - 1].balance : openingBalance(rows);
+    if (r.interest !== undefined || r.payment !== undefined || r.principal === undefined || r.annualRate === undefined || open === undefined) return;
+    r.interest = round2((open * r.annualRate) / 1200);
+    r.payment = round2(r.principal + r.interest);
+  });
+  rows.forEach((r, i) => {
+    if (r.interest !== undefined || r.principal !== undefined || r.payment === undefined || r.balance === undefined) return;
+    const prev = i > 0 ? rows[i - 1].balance : undefined;
+    if (prev === undefined) return;
+    r.principal = round2(prev - r.balance);
+    r.interest = round2(r.payment - r.principal);
+  });
+  const first = rows[0];
+  const second = rows[1];
+  if (!first || first.principal !== undefined || first.payment === undefined || first.balance === undefined || !second || second.interest === undefined || !(first.balance > 0)) return;
+  const share = second.interest / first.balance;
+  const open = original !== undefined && original > first.balance && original - first.balance <= first.payment ? original : (first.balance + first.payment) / (1 + share);
+  first.principal = round2(open - first.balance);
+  first.interest = round2(first.payment - first.principal);
 }
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const show = (d: string) => d.split("-").reverse().join("/");
+export const GENERIC_NAME = "הלוואה מיובאת";
 const cleanName = (s: string) => s.replace(/^(לוח (סילוקין|תשלומים)|פירוט|טבלת תשלומים)\s*[-:–]?\s*/, "").trim().slice(0, 120);
-function monthsApart(a: string, b: string): number {
-  return (Number(b.slice(0, 4)) - Number(a.slice(0, 4))) * 12 + Number(b.slice(5, 7)) - Number(a.slice(5, 7));
-}
-
 function rateSummary(rows: ImportedPaymentRow[]): Partial<Loan> {
   const rates = rows.map((r) => r.annualRate).filter((r): r is number => r !== undefined);
   if (rates.length === 0) return {};
@@ -608,28 +827,34 @@ function rateSummary(rows: ImportedPaymentRow[]): Partial<Loan> {
 
 function listLoans(table: SourceTable, m: Mapping, unread: Unread[]): FoundLoan[] {
   const out: FoundLoan[] = [];
+  const readRate = rateReader(table, m);
   for (const r of table.rows) {
     const text = (f: Field) => (m[f] === undefined ? "" : r[m[f]!]);
     const num = (f: Field) => parseNum(text(f)) ?? undefined;
     const warnings: string[] = [];
+    const notes: FoundLoan["notes"] = {};
     for (const f of ["currentBalance", "annualInterestRate", "monthlyPayment", "originalAmount"] as Field[]) {
-      if (text(f) !== "" && num(f) === undefined) warnings.push(`הערך "${text(f).slice(0, 30)}" לא נקרא`);
+      if (text(f) === "" || num(f) !== undefined) continue;
+      if (f === "annualInterestRate") notes[f] = `בקובץ כתוב "${text(f).slice(0, 30)}"${PRIME.test(text(f)) ? ". צריך להקליד את האחוז הכולל, פריים ועוד המרווח" : ""}`;
+      else if (f === "monthlyPayment") notes[f] = `בקובץ כתוב "${text(f).slice(0, 30)}"`;
+      else warnings.push(`הערך "${text(f).slice(0, 30)}" לא נקרא`);
     }
     const balance = num("currentBalance") ?? num("originalAmount");
     if (balance === undefined) {
       unread.push({ where: table.where, text: `שורה בלי יתרה: ${filled(r).slice(0, 4).join(" | ").slice(0, 120)}` });
       continue;
     }
+    const currency = table.headers.findIndex((h) => /^מטבע/.test(h));
+    if (currency >= 0 && r[currency] && !/שקל|ש"ח|ש״ח|₪|ILS|NIS|שח/.test(r[currency])) warnings.push(`ההלוואה רשומה במטבע "${r[currency].slice(0, 20)}", וכאן הכול מחושב בשקלים`);
     const interest = num("monthlyInterestAmount");
-    const rate = parseRate(text("annualInterestRate")) ?? (interest !== undefined && balance > 0 ? round2((interest / balance) * 1200) : undefined);
+    const rate = readRate(text("annualInterestRate")) ?? (interest !== undefined && balance > 0 ? round2((interest / balance) * 1200) : undefined);
     const principal = num("principalAmount");
     const payment = num("monthlyPayment") ?? (principal !== undefined && interest !== undefined ? round2(principal + interest) : undefined);
-    if (rate === undefined) warnings.push("אין ריבית");
-    if (payment === undefined) warnings.push("אין תשלום חודשי");
     out.push({
-      loan: { name: text("name") || table.title, currentBalance: balance, originalAmount: num("originalAmount") ?? balance, annualInterestRate: rate ?? 0, monthlyPayment: payment ?? 0, notes: text("notes") },
+      loan: { name: text("name") || table.title, currentBalance: balance, originalAmount: num("originalAmount") ?? balance, annualInterestRate: rate, monthlyPayment: payment, notes: text("notes") },
       source: table.where,
       warnings,
+      notes,
     });
   }
   return out;
@@ -652,21 +877,18 @@ export function loansFromDocument(answer: DocumentAnswer): ImportResult {
     const warnings: string[] = [];
     if (l.rows.length !== l.rowsInDocument) warnings.push(`במסמך ${l.rowsInDocument} שורות תשלום ונקראו ${l.rows.length}`);
     if (l.rows.length >= 2) {
-      const n = (v: string | number | null | undefined) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+      const n = (v: string | number | null | undefined) => (typeof v === "number" ? (Number.isFinite(v) ? v : undefined) : parseNum(v ?? "") ?? undefined);
       const rows = l.rows.map((r) => ({
         date: parseDate(String(r[0] ?? "")) ?? undefined, payment: n(r[1]), principal: n(r[2]), interest: n(r[3]), balance: n(r[4]), annualRate: n(r[5]),
       }));
       const noDate = rows.filter((r) => !r.date).length;
-      if (noDate > 0) warnings.push(`${noDate} שורות בלי תאריך`);
+      if (noDate > 0) warnings.push(`${count(noDate, "שורה אחת", "שורות")} בלי תאריך`);
       const found = finishSchedule(rows, { name: l.name, title: "", source: "המסמך", warnings, original: l.originalAmount });
       found.loan.notes = l.notes;
       return found;
     }
-    for (const [v, label] of [[l.currentBalance, "יתרה"], [l.annualInterestRate, "ריבית"], [l.monthlyPayment, "תשלום חודשי"]] as const) {
-      if (!v) warnings.push(`אין ${label} במסמך`);
-    }
     return {
-      loan: { name: l.name, originalAmount: l.originalAmount ?? l.currentBalance ?? 0, currentBalance: l.currentBalance ?? 0, annualInterestRate: l.annualInterestRate ?? 0, monthlyPayment: l.monthlyPayment ?? 0, startDate: l.startDate, notes: l.notes },
+      loan: { name: l.name, originalAmount: l.originalAmount ?? l.currentBalance ?? 0, currentBalance: l.currentBalance || undefined, annualInterestRate: l.annualInterestRate, monthlyPayment: l.monthlyPayment || undefined, startDate: l.startDate, notes: l.notes },
       source: "המסמך",
       warnings,
     };
