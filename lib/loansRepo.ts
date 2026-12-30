@@ -40,3 +40,4 @@ export async function saveLoans(userId: string, loans: Loan[], version?: string)
 }
 
 export const CHANGED_ELSEWHERE = "ההלוואות השתנו בינתיים בחלון או במכשיר אחר";
+export const OTHER_ACCOUNT = "בדפדפן הזה נכנסו בינתיים לחשבון אחר";

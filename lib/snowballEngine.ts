@@ -1,9 +1,9 @@
 import type { ActionItem, Assumptions, Loan, MonthlyAction, OneTime, PayoffPlan, PayoffStrategy, SimMonthRow } from "@/types";
 import { firstPaymentDate, graceKnown, payOwn, termsOf, type Terms } from "./schedule";
-import { addMonths, monthsApart, today } from "./utils";
+import { MAX_MONTHS, addMonths, monthsApart, today } from "./utils";
 
 /** A plan longer than this is shown as one that doesn't end. */
-export const MAX_MONTHS = 1200;
+export { MAX_MONTHS };
 const PAID = 0.005;
 
 interface LoanState {

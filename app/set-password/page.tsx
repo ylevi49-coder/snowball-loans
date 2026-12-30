@@ -53,7 +53,7 @@ export default function SetPasswordPage() {
       {token === "" ? (
         <AuthError>הקישור לא שלם. פתח את הקישור המלא שקיבלת.</AuthError>
       ) : (
-        <form onSubmit={submit} className="space-y-4">
+        <form method="post" onSubmit={submit} className="space-y-4">
           {error && <AuthError>{error}</AuthError>}
           <div>
             <label htmlFor="password" className="block text-sm font-medium text-slate-700 mb-1">סיסמה חדשה, {MIN} תווים לפחות</label>

@@ -1,17 +1,24 @@
 "use client";
 import { LogOut, Shield } from "lucide-react";
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import type { Loan } from "@/types";
 import { sendJson } from "@/lib/clientApi";
 import { KeepSignedIn } from "./KeepSignedIn";
-import { LoanWorkspace } from "./LoanWorkspace";
+import { LoanWorkspace } from "./WorkspaceInBrowser";
 import { Button } from "./ui/button";
 
-export function MyWorkspace({ email, isAdmin, initialLoans, version }: { email: string; isAdmin: boolean; initialLoans: Loan[]; version: string }) {
+/** The amounts that a person planned don't stay in the browser for the next one. */
+const forget = (key: string) => { try { localStorage.removeItem(key); } catch { /* nothing was kept */ } };
+
+export function MyWorkspace({ userId, email, isAdmin, initialLoans, version }: { userId: string; email: string; isAdmin: boolean; initialLoans: Loan[]; version: string }) {
   const saved = useRef(version);
+  const memoryKey = `snowball:plan:${userId}`;
+  // It used to be one place for everyone who signs in on this browser.
+  useEffect(() => { forget("snowball:plan"); }, []);
   const signOut = async () => {
     try {
       await sendJson("/api/auth/sign-out", "POST", {});
+      forget(memoryKey);
       window.location.href = "/login";
     } catch (err) {
       window.alert(`היציאה לא הצליחה. ${(err as Error).message}`);
@@ -24,8 +31,8 @@ export function MyWorkspace({ email, isAdmin, initialLoans, version }: { email: 
       initialLoans={initialLoans}
       subtitle="מחשבון פירעון הלוואות"
       exportName="הלוואות"
-      memoryKey="snowball:plan"
-      save={async (loans) => { saved.current = String((await sendJson("/api/loans", "PUT", { loans, version: saved.current })).version); }}
+      memoryKey={memoryKey}
+      save={async (loans) => { saved.current = String((await sendJson("/api/loans", "PUT", { loans, version: saved.current, userId })).version); }}
       headerExtra={
         <>
           {isAdmin && (

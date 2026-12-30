@@ -37,11 +37,22 @@ export function periodsApart(a: string, b: string): number {
   return Math.max(days < 10 ? 0 : 1, Math.round(days / 30.44));
 }
 
+/** No plan and no table is longer than this. It also keeps a wrong date from starting an endless calculation. */
+export const MAX_MONTHS = 1200;
+
+/** A day written as YYYY-MM-DD, in years that a loan can have. */
+export function isDay(s: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return false;
+  const [year, month, d] = m.slice(1).map(Number);
+  return year >= 1900 && year <= 2200 && month >= 1 && month <= 12 && d >= 1 && d <= 31;
+}
+
 /** Whole months that passed between two days. From the last day of a month to the last day of another is whole too. */
 export function wholeMonths(from: string, to: string): number {
-  let n = monthsApart(from, to);
-  while (n > 0 && addMonths(from, n) > to) n--;
-  return Math.max(0, n);
+  if (!isDay(from) || !isDay(to)) return 0;
+  const n = monthsApart(from, to);
+  return Math.max(0, n > 0 && addMonths(from, n) > to ? n - 1 : n);
 }
 
 /** 2027-01-15 as 01/2027. A plan is by months, so it has no exact day. */

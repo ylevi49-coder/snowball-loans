@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
-import { fail, guarded, readJson } from "@/lib/api";
-import { aiClient, aiModel, answerJson, takeAiCall } from "@/lib/ai";
+import { fail, guarded, withJson } from "@/lib/api";
+import { aiClient, aiModel, answerJson, hasAiCall, takeAiCall } from "@/lib/ai";
 
 const bodySchema = z.object({
   data: z.base64().min(1),
@@ -39,15 +39,23 @@ const PROMPT = `המסמך הזה הוא מבנק ישראלי, ויש בו הל
 
 const TOO_LONG = "המסמך ארוך מדי לקריאה אחת, ולכן לא נקרא ממנו כלום. אפשר לחלק אותו לכמה קבצים, או להוריד מהבנק Excel";
 
-export const POST = guarded(async (req, user) => {
-  // 10 MB of file is about 14 MB as text.
-  const body = bodySchema.safeParse(await readJson(req, 14_500_000));
-  if (!body.success) return fail("הקובץ גדול מדי או לא נתמך. אפשר PDF או תמונה עד 10 מגה", 400);
-  const { data, mediaType } = body.data;
+const NO_CALLS = "הגעת למספר הניתוחים היומי. אפשר להמשיך מחר, או להוסיף ידנית";
+// 10 MB of file is about 14 MB as text.
+const FILE_BODY = { bytes: 14_500_000, objects: 1 };
 
+export const POST = guarded(async (req, user) => {
+  // Checked before the file is read, so a request that can't be answered costs nothing.
   const client = aiClient();
   if (!client) return NextResponse.json({ error: "NO_API_KEY" });
-  if (!takeAiCall(user.id)) return fail("הגעת למספר הניתוחים היומי. אפשר להמשיך מחר, או להוסיף ידנית", 429);
+  if (!(await hasAiCall(user.id))) return fail(NO_CALLS, 429);
+  return withJson(req, user, FILE_BODY, (json) => readFile(json, client, user.id));
+});
+
+async function readFile(json: unknown, client: Anthropic, userId: string): Promise<Response> {
+  const body = bodySchema.safeParse(json);
+  if (!body.success) return fail("הקובץ גדול מדי או לא נתמך. אפשר PDF או תמונה עד 10 מגה", 400);
+  const { data, mediaType } = body.data;
+  if (!(await takeAiCall(userId))) return fail(NO_CALLS, 429);
 
   const file: Anthropic.ContentBlockParam =
     mediaType === "application/pdf"
@@ -78,4 +86,4 @@ export const POST = guarded(async (req, user) => {
     console.error("ai-pdf-extract failed:", err instanceof Anthropic.APIError ? err.status : "bad answer");
     return fail("לא הצלחתי לקרוא את המסמך. אפשר לנסות שוב או להוסיף ידנית", 502);
   }
-});
+}

@@ -4,7 +4,7 @@ import { useRef } from "react";
 import type { Loan } from "@/types";
 import { sendJson } from "@/lib/clientApi";
 import { KeepSignedIn } from "./KeepSignedIn";
-import { LoanWorkspace } from "./LoanWorkspace";
+import { LoanWorkspace } from "./WorkspaceInBrowser";
 
 export function AdminUserWorkspace({ userId, email, initialLoans, version }: { userId: string; email: string; initialLoans: Loan[]; version: string }) {
   const saved = useRef(version);

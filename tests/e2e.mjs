@@ -51,6 +51,11 @@ const signUp = await guest("/api/auth/sign-up/email", { method: "POST", body: { 
 assert.ok(signUp.status >= 400);
 step("nobody can register alone");
 
+const big = (path) => guest(path, { method: "POST", body: { email: "x@example.com", password: "x".repeat(20_000) } });
+assert.equal((await big("/api/auth/sign-in/email")).status, 413);
+assert.match((await guest("/login")).text, /<form[^>]*method="post"/);
+step("a visitor can't send a large sign-in request, and the form never puts a password in the address");
+
 const admin = client();
 const user = client();
 const who = [[admin, process.env.ADMIN_LINK, process.env.ADMIN_EMAIL], [user, process.env.USER_LINK, process.env.USER_EMAIL]];
@@ -71,6 +76,11 @@ step("after five saves the newest loans come back, not an example");
 assert.equal((await user("/api/loans", { method: "PUT", body: [loan("a", { currentBalance: -1 })] })).status, 400);
 assert.equal((await user("/api/loans", { method: "PUT", body: [], origin: "https://evil.example" })).status, 403);
 assert.equal((await user("/api/loans", { method: "PUT", body: [], origin: null })).status, 403);
+assert.match((await user("/")).text, /currentBalance\\?":5/);
+const table = (row) => [loan("a", { useSchedule: true, importedSchedule: [{ payment: 1, ...row }] })];
+for (const bad of [table({ date: "9e99-01-01" }), table({ date: "9999-12-01" }), table({ date: "2026-01-01", balance: 1e308 }), [loan("a", { balanceDate: "x" })]])
+  assert.equal((await user("/api/loans", { method: "PUT", body: bad })).status, 400);
+assert.equal((await user("/api/loans", { method: "PUT", body: { loans: [], version: "", userId: "someone-else" } })).status, 409);
 assert.match((await user("/")).text, /currentBalance\\?":5/);
 step("bad data and requests from other sites change nothing");
 

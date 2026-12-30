@@ -1,9 +1,14 @@
 import { z } from "zod";
 import type { Loan } from "@/types";
+import { isDay } from "./utils";
 
 const money = z.number().finite().min(0).max(1e10);
 const rate = z.number().finite().min(0).max(100);
-const optNum = z.number().finite().nullish().transform((v) => v ?? undefined);
+/** Eight digits after the point are enough for any amount or rate. A number like 1e-300 takes hundreds of digits in the database. */
+const short = (v: number) => Math.round(v * 1e8) / 1e8;
+const optNum = z.number().finite().min(-1e10).max(1e10).nullish().transform((v) => (v === null || v === undefined ? undefined : short(v)));
+/** Calculations count months from these days, so only real ones are taken. */
+const dayText = z.string().refine(isDay, "not a day");
 
 const loan = z.object({
   id: z.string().min(1).max(100),
@@ -13,7 +18,7 @@ const loan = z.object({
   annualInterestRate: rate,
   monthlyPayment: money,
   status: z.enum(["active", "paid", "frozen", "grace"]),
-  priority: z.number().finite(),
+  priority: z.number().finite().min(-1e15).max(1e15),
   startDate: z.string().max(30),
   notes: z.string().max(2000).optional(),
   rateType: z.enum(["fixed", "variable", "prime", "cpi"]).optional(),
@@ -23,7 +28,7 @@ const loan = z.object({
   importedSchedule: z
     .array(
       z.object({
-        date: z.string().max(40).optional(),
+        date: dayText.optional(),
         payment: optNum,
         principal: optNum,
         interest: optNum,
@@ -34,9 +39,9 @@ const loan = z.object({
     .max(1200)
     .optional(),
   useSchedule: z.boolean().optional(),
-  balanceDate: z.string().max(30).optional(),
+  balanceDate: dayText.optional(),
   ownBalance: money.optional(),
-  graceEnd: z.string().max(30).optional(),
+  graceEnd: dayText.optional(),
   gracePays: z.enum(["interest", "nothing"]).optional(),
   prepayFee: money.optional(),
   prepayPercent: rate.optional(),
@@ -44,6 +49,8 @@ const loan = z.object({
 });
 
 export const MAX_LOANS = 200;
+/** The most that a request with loans can hold: each loan and each row of a table is one object. */
+export const LOANS_BODY = { bytes: 5_000_000, objects: 250_000 };
 const loansSchema = z
   .array(loan)
   .max(MAX_LOANS)
@@ -59,6 +66,8 @@ const FIELDS: Record<string, string> = {
   prepayPercent: "העמלה באחוזים צריכה להיות בין 0 ל-100",
   prepayMinPercent: "המינימום לפירעון צריך להיות בין 0 ל-100 אחוז",
   graceEnd: "התאריך של סיום הגרייס לא תקין",
+  balanceDate: "התאריך של היתרה לא תקין",
+  importedSchedule: "בטבלת התשלומים יש תאריך או מספר לא תקין",
   monthlyPayment: "התשלום החודשי צריך להיות מספר חיובי, עד 10 מיליארד",
 };
 

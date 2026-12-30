@@ -19,6 +19,8 @@ const SHEET_EXTS = [".xlsx", ".xls", ".csv"];
 const AI_TYPES: Record<string, string> = { ".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp" };
 const ACCEPT = [...SHEET_EXTS, ...Object.keys(AI_TYPES)].join(",");
 const MAX_AI_FILE = 10 * 1024 * 1024;
+/** Each question to the AI counts against the person's day, so one file can't use them all. */
+const MAX_AI_TABLES = 3;
 
 const FIELD_OPTIONS: { value: Field | ""; label: string }[] = [
   { value: "", label: "לא להכניס" },
@@ -81,10 +83,14 @@ export function ImportWizard({ open, existing, onClose, onImport }: Props) {
     const parsed = await parseFile(f);
     const guesses = parsed.tables.map(guessMapping);
     // The AI helps only with tables whose column names we don't know. Without it the person matches them.
+    let asked = 0;
     for (const [i, table] of parsed.tables.entries()) {
+      if (!live()) return;
       if (isUnderstood(table, guesses[i])) continue;
       const twin = parsed.tables.findIndex((t, k) => k < i && t.headers.join("|") === table.headers.join("|"));
       if (twin >= 0) { guesses[i] = guesses[twin]; continue; }
+      if (asked >= MAX_AI_TABLES) continue;
+      asked++;
       try {
         const answer = await sendJson("/api/ai-mapping", "POST", { headers: table.headers.slice(0, 60), sampleRows: table.rows.slice(0, 5).map((r) => r.slice(0, 60).map((c) => c.slice(0, 500))) });
         for (const [field, column] of Object.entries((answer.mapping ?? {}) as Record<string, string>)) {

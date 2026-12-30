@@ -1,6 +1,6 @@
 import type { ImportedPaymentRow, Loan } from "@/types";
 import { openingBalance } from "./schedule";
-import { count, periodsApart, today } from "./utils";
+import { count, isDay, periodsApart, today } from "./utils";
 
 export type Cell = string | number | boolean | Date | null | undefined;
 
@@ -67,8 +67,8 @@ export function parseDate(raw: string | undefined): string | null {
     : [0, 0, 0]
   ).map(Number);
   const year = y > 0 && y < 100 ? 2000 + y : y;
-  if (!year || m < 1 || m > 12 || d < 1 || d > 31) return null;
-  return `${year}-${pad(m)}-${pad(d)}`;
+  const day = `${year}-${pad(m)}-${pad(d)}`;
+  return isDay(day) ? day : null;
 }
 
 /** Inside a date column a bare number can be Excel's own count of days since 1900. */

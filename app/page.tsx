@@ -7,5 +7,5 @@ export default async function Home() {
   const user = await currentUser();
   if (!user) redirect("/login");
   const { loans, version } = await getLoans(user.id);
-  return <MyWorkspace email={user.email} isAdmin={user.isAdmin} initialLoans={loans} version={version} />;
+  return <MyWorkspace userId={user.id} email={user.email} isAdmin={user.isAdmin} initialLoans={loans} version={version} />;
 }

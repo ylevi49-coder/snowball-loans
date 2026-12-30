@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
-import { fail, guarded, readJson } from "@/lib/api";
+import { fail, guarded, withJson } from "@/lib/api";
 import { aiClient, aiModel, answerJson, takeAiCall } from "@/lib/ai";
 
 const LOAN_FIELDS = [
@@ -25,14 +25,14 @@ const bodySchema = z.object({
 /** Without an AI answer the person simply matches the columns by hand. */
 const manual = (explanation: string) => NextResponse.json({ mapping: {}, confidence: 0, explanation });
 
-export const POST = guarded(async (req, user) => {
-  const body = bodySchema.safeParse(await readJson(req, 300_000));
+export const POST = guarded((req, user) => withJson(req, user, { bytes: 300_000, objects: 100 }, async (json) => {
+  const body = bodySchema.safeParse(json);
   if (!body.success) return fail("הבקשה לא תקינה", 400);
   const { headers, sampleRows } = body.data;
 
   const client = aiClient();
   if (!client) return manual("זיהוי אוטומטי לא מחובר, אפשר להתאים את העמודות ידנית");
-  if (!takeAiCall(user.id)) return manual("הגעת למספר הניתוחים היומי, אפשר להתאים את העמודות ידנית");
+  if (!(await takeAiCall(user.id))) return manual("הגעת למספר הניתוחים היומי, אפשר להתאים את העמודות ידנית");
 
   try {
     const sampleStr = sampleRows
@@ -105,4 +105,4 @@ ${LOAN_FIELDS.map((f) => `- ${f.key}: ${f.label}`).join("\n")}
     console.error("ai-mapping failed:", err instanceof Anthropic.APIError ? err.status : "bad answer");
     return manual("הזיהוי האוטומטי לא הצליח, אפשר להתאים את העמודות ידנית");
   }
-});
+}));

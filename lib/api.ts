@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { parseJson, readBytes, sizeOf, takeRoom } from "./body";
 import { currentUser, type CurrentUser } from "./session";
 
 export const fail = (error: string, status: number) => NextResponse.json({ error }, { status });
@@ -27,26 +28,18 @@ export function guarded(handler: Handler, opts: { admin?: boolean } = {}) {
   };
 }
 
-/** Reads JSON up to a size limit. Returns undefined when it is too big or not JSON. */
-export async function readJson(req: Request, maxBytes: number): Promise<unknown> {
-  if (Number(req.headers.get("content-length") ?? 0) > maxBytes) return undefined;
-  const reader = req.body?.getReader();
-  if (!reader) return undefined;
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.length;
-    if (size > maxBytes) {
-      await reader.cancel();
-      return undefined;
-    }
-    chunks.push(value);
-  }
+export const BUSY = "השרת עסוק כרגע. אפשר לנסות שוב בעוד רגע";
+
+/**
+ * Reads JSON up to a size limit and gives it to the handler. It is undefined when it is too big or not JSON.
+ * The room it takes in memory is kept until the handler is done.
+ */
+export async function withJson(req: Request, user: CurrentUser, max: { bytes: number; objects: number }, use: (json: unknown) => Promise<Response>): Promise<Response> {
+  const release = takeRoom(user.id, sizeOf(req, max.bytes));
+  if (!release) return fail(BUSY, 429);
   try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  } catch {
-    return undefined;
+    return await use(parseJson(await readBytes(req, max.bytes), max.objects));
+  } finally {
+    release();
   }
 }

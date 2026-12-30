@@ -1,7 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { db } from "./db";
 
 const DAILY_LIMIT = 30;
-const used = new Map<string, number>();
 
 /** null when no key is set. Everything except file reading by AI works without it. */
 export function aiClient(): Anthropic | null {
@@ -11,14 +11,20 @@ export function aiClient(): Anthropic | null {
 
 export const aiModel = () => process.env.ANTHROPIC_MODEL || "claude-sonnet-4-6";
 
-/** Counts one AI call. False when this user has used up today's calls. Kept in memory, so a restart resets it. */
-export function takeAiCall(userId: string): boolean {
-  const key = `${new Date().toISOString().slice(0, 10)}:${userId}`;
-  const count = used.get(key) ?? 0;
-  if (count >= DAILY_LIMIT) return false;
-  if (count === 0) for (const k of used.keys()) if (!k.startsWith(key.slice(0, 10))) used.delete(k);
-  used.set(key, count + 1);
-  return true;
+/** Does this person have AI calls left today? Asked before a large file is read. */
+export async function hasAiCall(userId: string): Promise<boolean> {
+  const { rows } = await db().query("select 1 from ai_calls where user_id = $1 and day = current_date and calls >= $2", [userId, DAILY_LIMIT]);
+  return rows.length === 0;
+}
+
+/** Counts one AI call. False when this user has used up today's calls. One statement, so calls at the same moment all count. */
+export async function takeAiCall(userId: string): Promise<boolean> {
+  const { rows } = await db().query(
+    `insert into ai_calls (user_id, day, calls) values ($1, current_date, 1)
+     on conflict (user_id, day) do update set calls = ai_calls.calls + 1 where ai_calls.calls < $2 returning calls`,
+    [userId, DAILY_LIMIT]
+  );
+  return rows.length > 0;
 }
 
 export function answerJson(message: Anthropic.Message): Record<string, unknown> {

@@ -1,5 +1,5 @@
 import type { Assumptions, ImportedPaymentRow, Loan } from "@/types";
-import { addMonths, monthsApart, periodsApart, today, wholeMonths } from "./utils";
+import { MAX_MONTHS, addMonths, monthsApart, periodsApart, today, wholeMonths } from "./utils";
 
 /** The bank's own payment table drives the calculation until the person changes the loan by hand. */
 export function scheduleOf(loan: Loan): ImportedPaymentRow[] | null {
@@ -89,7 +89,8 @@ export function balanceSince(loan: Loan, balance: number, from: string, months: 
 /** The balance after a number of monthly payments. When the payment doesn't cover the interest, the debt grows. */
 export function balanceAfter(balance: number, annualRate: number, payment: number, months: number): number {
   let b = balance;
-  for (let i = 0; i < months && b > 0; i++) b = Math.max(0, b * (1 + annualRate / 1200) - payment);
+  const n = Math.min(months, MAX_MONTHS);
+  for (let i = 0; i < n && b > 0; i++) b = Math.max(0, b * (1 + annualRate / 1200) - payment);
   return Math.round(b * 100) / 100;
 }
 
@@ -224,7 +225,8 @@ export function termsOf(loan: Loan, first: string, assume: Assumptions = {}, day
     rate = rows[i].annualRate ?? rate;
     if (i < from) continue;
     let step = ownSteps[i - from];
-    const at = Math.max(filled, rows[i].date ? monthsApart(first, rows[i].date!) + 1 : filled + 1, 1);
+    // Rows after the longest plan all wait in the month after it, so a far date can't make the table endless.
+    const at = Math.min(MAX_MONTHS + 1, Math.max(filled, rows[i].date ? monthsApart(first, rows[i].date!) + 1 : filled + 1, 1));
     // A loan that starts later has no interest before that.
     if (i === 0 && at > gap) { opens = at - gap; filled = opens; }
     if (index !== 1) {

@@ -1,11 +1,14 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Loader2, LogIn } from "lucide-react";
 import { AuthCard, AuthError, authButton, authInput } from "./AuthCard";
 
 export function LoginForm() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  // Before the page is ready the browser would send the form by itself, with the password in the address.
+  const [ready, setReady] = useState(false);
+  useEffect(() => setReady(true), []);
 
   const submit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -34,7 +37,7 @@ export function LoginForm() {
 
   return (
     <AuthCard title="כניסה למחשבון פירעון ההלוואות">
-      <form onSubmit={submit} className="space-y-4">
+      <form method="post" onSubmit={submit} className="space-y-4">
         {error && <AuthError>{error}</AuthError>}
         <div>
           <label htmlFor="email" className="block text-sm font-medium text-slate-700 mb-1">אימייל</label>
@@ -44,7 +47,7 @@ export function LoginForm() {
           <label htmlFor="password" className="block text-sm font-medium text-slate-700 mb-1">סיסמה</label>
           <input id="password" name="password" type="password" required autoComplete="current-password" dir="ltr" className={authInput} />
         </div>
-        <button type="submit" disabled={loading} className={authButton}>
+        <button type="submit" disabled={loading || !ready} className={authButton}>
           {loading ? <Loader2 size={16} className="animate-spin" /> : <LogIn size={16} />}כניסה
         </button>
       </form>

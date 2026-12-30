@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { fail, guarded, readJson } from "@/lib/api";
+import { fail, guarded, withJson } from "@/lib/api";
 import { db } from "@/lib/db";
 import { createPasswordLink, dropPasswordLinks } from "@/lib/passwordLink";
-import { parseLoans } from "@/lib/schemas";
+import { LOANS_BODY, parseLoans } from "@/lib/schemas";
 import { CHANGED_ELSEWHERE, saveLoans } from "@/lib/loansRepo";
 
 const userId = z.string().min(1).max(100);
@@ -23,8 +23,8 @@ const bodySchema = z.discriminatedUnion("action", [
 const isDuplicate = (err: unknown) => (err as { code?: string }).code === "23505";
 
 export const POST = guarded(
-  async (req, admin) => {
-    const parsed = bodySchema.safeParse(await readJson(req, 5_000_000));
+  (req, admin) => withJson(req, admin, LOANS_BODY, async (json) => {
+    const parsed = bodySchema.safeParse(json);
     if (!parsed.success) return fail("הבקשה לא תקינה", 400);
     const body = parsed.data;
     const ok = (message: string, extra: object = {}) => NextResponse.json({ ok: true, message, ...extra });
@@ -80,6 +80,6 @@ export const POST = guarded(
         return ok("ההלוואות עודכנו", { version });
       }
     }
-  },
+  }),
   { admin: true }
 );

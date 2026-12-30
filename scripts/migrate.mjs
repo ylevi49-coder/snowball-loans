@@ -43,7 +43,7 @@ try {
     `${exists ? "alter" : "create"} role snowball_app with login nosuperuser nocreatedb nocreaterole password ${client.escapeLiteral(appPassword)}`
   );
   await client.query("grant usage on schema public to snowball_app");
-  await client.query("grant select, insert, update, delete on users, sessions, accounts, verifications, rate_limits, loans to snowball_app");
+  await client.query("grant select, insert, update, delete on users, sessions, accounts, verifications, rate_limits, loans, ai_calls to snowball_app");
   console.log("database ready");
 } finally {
   await client.end();
